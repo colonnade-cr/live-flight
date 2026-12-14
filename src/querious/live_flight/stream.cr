@@ -1,0 +1,410 @@
+require "./frame"
+
+module Querious
+  module LiveFlight
+    # Producer-side handle for pushing `LiveFrame`s into a bounded `LiveStream`
+    # channel with automatic backpressure and leak-free early cancellation.
+    class LiveStreamSender
+      getter channel : Channel(LiveFrame | Nil)
+      getter cancellation : CancellationToken
+
+      @finished = Atomic(Bool).new(false)
+
+      def initialize(
+        @channel : Channel(LiveFrame | Nil),
+        @cancellation : CancellationToken = CancellationToken.new,
+      )
+      end
+
+      @[AlwaysInline]
+      def cancelled? : Bool
+        @cancellation.cancelled?
+      end
+
+      @[AlwaysInline]
+      def finished? : Bool
+        @finished.get
+      end
+
+      # Sends `frame` downstream, blocking if the bounded channel is full.
+      # If the stream was cancelled or closed, deterministically releases
+      # `frame` and returns `false`.
+      def send(frame : LiveFrame) : Bool
+        if @cancellation.cancelled? || @finished.get
+          frame.release
+          return false
+        end
+
+        begin
+          @channel.send(frame)
+          true
+        rescue Channel::ClosedError
+          frame.release
+          false
+        end
+      end
+
+      # Cleanly terminates the stream. Idempotent.
+      def finish : Nil
+        return if @finished.swap(true)
+        @channel.close
+      end
+    end
+
+    # Bounded channel-backed pull stream of `LiveFrame`s with cooperative
+    # `CancellationToken` and zero-leak cleanup on `#close`.
+    class LiveStream
+      getter cancellation : CancellationToken
+
+      @channel : Channel(LiveFrame | Nil)
+      @closed = Atomic(Bool).new(false)
+      @on_close : Proc(Nil)?
+
+      def initialize(
+        @channel : Channel(LiveFrame | Nil),
+        @cancellation : CancellationToken = CancellationToken.new,
+        @on_close : Proc(Nil)? = nil,
+      )
+      end
+
+      # Creates a connected `{LiveStreamSender, LiveStream}` pair backed by a
+      # bounded `Channel(LiveFrame | Nil)`.
+      def self.pipe(
+        capacity : Int32 = 16,
+        cancellation : CancellationToken = CancellationToken.new,
+        on_close : Proc(Nil)? = nil,
+      ) : {LiveStreamSender, LiveStream}
+        ch = Channel(LiveFrame | Nil).new(capacity)
+        sender = LiveStreamSender.new(ch, cancellation)
+        stream = new(ch, cancellation, on_close)
+        {sender, stream}
+      end
+
+      # Spawns a background producer fiber feeding a new bounded `LiveStream`.
+      def self.spawn(
+        capacity : Int32 = 16,
+        cancellation : CancellationToken = CancellationToken.new,
+        on_close : Proc(Nil)? = nil,
+        &producer : LiveStreamSender -> Nil
+      ) : LiveStream
+        sender, stream = pipe(capacity, cancellation, on_close)
+        ::spawn do
+          begin
+            producer.call(sender)
+          ensure
+            sender.finish
+          end
+        end
+        stream
+      end
+
+      # Creates a finite `LiveStream` preloaded with `frames`.
+      def self.from_frames(frames : Array(LiveFrame), capacity : Int32? = nil) : LiveStream
+        cap = capacity || Math.max(frames.size, 1)
+        if frames.size <= cap
+          sender, stream = pipe(cap)
+          frames.each do |frame|
+            break unless sender.send(frame)
+          end
+          sender.finish
+          stream
+        else
+          spawn(cap) do |sender|
+            frames.each do |frame|
+              unless sender.send(frame)
+                # Release any remaining frames that were not sent.
+                next
+              end
+            end
+          end
+        end
+      end
+
+      @[AlwaysInline]
+      def closed? : Bool
+        @closed.get
+      end
+
+      @[AlwaysInline]
+      def cancelled? : Bool
+        @cancellation.cancelled?
+      end
+
+      # Pulls the next `LiveFrame`, or `nil` when the stream has ended or closed.
+      def next_frame : LiveFrame?
+        return nil if @closed.get
+
+        frame = @channel.receive?
+        if frame.nil?
+          @closed.set(true)
+          return nil
+        end
+
+        frame
+      end
+
+      # Pulls the next `LiveFrame`, waiting at most `timeout_span`.
+      # Returns `:timeout` if the deadline elapses before a frame arrives.
+      def next_frame_with_timeout(timeout_span : Time::Span) : LiveFrame | Symbol | Nil
+        return nil if @closed.get
+
+        if timeout_span <= Time::Span.zero
+          select
+          when frame = @channel.receive?
+            if frame.nil?
+              @closed.set(true)
+              return nil
+            end
+            return frame
+          else
+            return :timeout
+          end
+        end
+
+        select
+        when frame = @channel.receive?
+          if frame.nil?
+            @closed.set(true)
+            return nil
+          end
+          frame
+        when timeout(timeout_span)
+          :timeout
+        end
+      end
+
+      # Iterates over every frame until end-of-stream, always closing on exit.
+      # Caller owns each yielded `LiveFrame` and must `#release` it when finished.
+      def each(&block : LiveFrame ->) : Nil
+        begin
+          while (frame = next_frame)
+            yield frame
+          end
+        ensure
+          close
+        end
+      end
+
+      # Collects all remaining frames into an `Array(LiveFrame)`.
+      # Releases collected frames if an exception interrupts iteration.
+      def collect_frames : Array(LiveFrame)
+        out = [] of LiveFrame
+        begin
+          each { |frame| out << frame }
+          out
+        rescue ex
+          out.each(&.release)
+          raise ex
+        end
+      end
+
+      # Cancels upstream producers, closes the channel, and deterministically
+      # releases all buffered `LiveFrame`s. Idempotent.
+      def close : Nil
+        return if @closed.swap(true)
+
+        @cancellation.cancel
+        @channel.close
+        loop do
+          begin
+            queued = @channel.receive
+            queued.try(&.release)
+          rescue Channel::ClosedError
+            break
+          end
+        end
+
+        @on_close.try(&.call)
+        Fiber.yield
+      end
+    end
+
+    # Lightweight background timer fiber that periodically emits
+    # `FrameKind::Heartbeat` frames carrying the latest watermark until
+    # explicitly stopped or the target `LiveStreamSender` is cancelled/closed.
+    class HeartbeatEmitter
+      getter interval : Time::Span
+      getter table : String?
+
+      @sender : LiveStreamSender
+      @watermark_ns : Atomic(Int64)
+      @watermark_provider : Proc(Int64)?
+      @started = Atomic(Bool).new(false)
+      @stopped = Atomic(Bool).new(false)
+      @stop_ch = Channel(Nil).new(1)
+      @done_ch = Channel(Nil).new(1)
+
+      def initialize(
+        @sender : LiveStreamSender,
+        @interval : Time::Span = 1.second,
+        initial_watermark_ns : Int64 = 0_i64,
+        @table : String? = nil,
+        @watermark_provider : Proc(Int64)? = nil,
+      )
+        @watermark_ns = Atomic(Int64).new(initial_watermark_ns)
+      end
+
+      def update_watermark(watermark_ns : Int64) : Nil
+        @watermark_ns.set(watermark_ns)
+      end
+
+      def current_watermark_ns : Int64
+        if provider = @watermark_provider
+          provider.call
+        else
+          @watermark_ns.get
+        end
+      end
+
+      def start : self
+        return self if @started.swap(true)
+
+        spawn do
+          begin
+            loop do
+              break if @stopped.get || @sender.cancelled? || @sender.finished?
+
+              select
+              when @stop_ch.receive?
+                break
+              when timeout(@interval)
+                break if @stopped.get || @sender.cancelled? || @sender.finished?
+                frame = LiveFrame.heartbeat(current_watermark_ns, table: @table)
+                break unless @sender.send(frame)
+              end
+            end
+          ensure
+            @done_ch.close
+          end
+        end
+        self
+      end
+
+      def stop : Nil
+        return if @stopped.swap(true)
+        @stop_ch.close
+        @done_ch.receive? if @started.get
+      end
+
+      def stopped? : Bool
+        @stopped.get
+      end
+    end
+
+    # Concurrently multiplexes multiple `LiveStream` legs into a single unified
+    # `LiveStream`, deduplicating `Schema` frames per table and combining
+    # terminal `Complete` statistics for bounded queries.
+    module StreamMultiplexer
+      extend self
+
+      def merge_legs(
+        legs : Array(LiveStream),
+        live : Bool = false,
+        capacity : Int32 = 16,
+      ) : LiveStream
+        out_cancel = CancellationToken.new
+        all_done = Channel(Nil).new(1)
+
+        if legs.empty?
+          sender, stream = LiveStream.pipe(capacity, out_cancel)
+          unless live
+            sender.send(LiveFrame.complete(QueryStats.new))
+          end
+          sender.finish
+          all_done.close
+          return stream
+        end
+
+        on_close = -> do
+          legs.each(&.close)
+          all_done.receive?
+          nil
+        end
+
+        out_sender, out_stream = LiveStream.pipe(capacity, out_cancel, on_close: on_close)
+
+        schema_mutex = Mutex.new
+        seen_schemas = Set(String?).new
+
+        stats_mutex = Mutex.new
+        total_rows = 0_i64
+        total_warnings = 0_i64
+        max_exec_us = 0_i64
+
+        leg_done = Channel(Nil).new(legs.size)
+
+        legs.each do |leg|
+          spawn do
+            begin
+              while (frame = leg.next_frame)
+                if out_cancel.cancelled?
+                  frame.release
+                  break
+                end
+
+                case frame.kind
+                when FrameKind::Schema
+                  should_emit = schema_mutex.synchronize do
+                    if seen_schemas.includes?(frame.table)
+                      false
+                    else
+                      seen_schemas.add(frame.table)
+                      true
+                    end
+                  end
+                  if should_emit
+                    break unless out_sender.send(frame)
+                  else
+                    frame.release
+                  end
+                when FrameKind::Complete
+                  if stats = frame.metadata.stats
+                    stats_mutex.synchronize do
+                      total_rows += stats.rows_returned
+                      total_warnings += stats.warning_count
+                      if stats.execution_time_us > max_exec_us
+                        max_exec_us = stats.execution_time_us
+                      end
+                    end
+                  end
+                  frame.release
+                else
+                  break unless out_sender.send(frame)
+                end
+              end
+            rescue ex
+              unless out_cancel.cancelled?
+                stats_mutex.synchronize { total_warnings += 1_i64 }
+                out_sender.send(LiveFrame.warning("leg_error", ex.message || ex.class.name))
+              end
+            ensure
+              leg.close
+              leg_done.send(nil)
+            end
+          end
+        end
+
+        spawn do
+          begin
+            legs.size.times { leg_done.receive }
+            if !live && !out_cancel.cancelled?
+              combined = stats_mutex.synchronize do
+                QueryStats.new(
+                  rows_returned: total_rows,
+                  execution_time_us: max_exec_us,
+                  warning_count: total_warnings,
+                )
+              end
+              out_sender.send(LiveFrame.complete(combined))
+            end
+          ensure
+            out_sender.finish
+            all_done.close
+          end
+        end
+
+        out_stream
+      end
+    end
+  end
+end

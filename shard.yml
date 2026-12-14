@@ -1,0 +1,26 @@
+name: querious-live-flight
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Reactive LiveFrame streaming protocol over Arrow Flight (Schema, Data, Append, Update, Expire, Replace,
+  Heartbeat, Warning, Complete), stream leg multiplexing, UI ViewDelta strategies, and scatter-gather cluster coordination for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-flight-sql:
+    github: querious-cr/flight-sql
+    branch: main
+  querious-arrow-ipc:
+    github: querious-cr/arrow-ipc
+    branch: main
+  querious-cluster:
+    github: querious-cr/cluster
+    branch: main
+  querious-substrait:
+    github: querious-cr/substrait
+    branch: main

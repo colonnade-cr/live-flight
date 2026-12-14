@@ -1,0 +1,693 @@
+require "./frame"
+
+module Querious
+  module LiveFlight
+    # Wire encoding format for `Flight::FlightData#app_metadata` and framing rules.
+    enum WireFormat
+      Json
+      Bincode
+    end
+
+    # Byte-for-byte compatible Rust `bincode` v1 (default little-endian fixed-width)
+    # codec for `sequins-flight`'s `SeqlMetadata` enum.
+    #
+    # Wire rules (bincode 1.x defaults):
+    # - Fixed-width little-endian integers (`u8`, `u32`, `u64`)
+    # - Enum discriminants encoded as `u32` LE
+    # - `Option<T>` encoded as `u8` (`0 = None`, `1 = Some` followed by `T`)
+    # - `String` encoded as `u64` LE byte length followed by UTF-8 bytes
+    # - `Vec<T>` encoded as `u64` LE element count followed by elements
+    module BincodeCodec
+      extend self
+
+      # Rust `SeqlMetadata` variant discriminants (`u32` LE).
+      TAG_SCHEMA    = 0_u32
+      TAG_DATA      = 1_u32
+      TAG_APPEND    = 2_u32
+      TAG_UPDATE    = 3_u32
+      TAG_EXPIRE    = 4_u32
+      TAG_REPLACE   = 5_u32
+      TAG_HEARTBEAT = 6_u32
+      TAG_COMPLETE  = 7_u32
+      TAG_WARNING   = 8_u32
+
+      # Rust `seql_ast::schema::ResponseShape` discriminants (`u32` LE).
+      SHAPE_TABLE          = 0_u32
+      SHAPE_TIME_SERIES    = 1_u32
+      SHAPE_HEATMAP        = 2_u32
+      SHAPE_TRACE_TREE     = 3_u32
+      SHAPE_TRACE_TIMELINE = 4_u32
+      SHAPE_PATTERN_GROUPS = 5_u32
+      SHAPE_SCALAR         = 6_u32
+
+      # Rust `seql_ast::schema::DataType` discriminants (`u32` LE).
+      TYPE_STRING    =  0_u32
+      TYPE_INT64     =  1_u32
+      TYPE_UINT64    =  2_u32
+      TYPE_FLOAT64   =  3_u32
+      TYPE_BOOL      =  4_u32
+      TYPE_TIMESTAMP =  5_u32
+      TYPE_DURATION  =  6_u32
+      TYPE_STATUS    =  7_u32
+      TYPE_SPAN_KIND =  8_u32
+      TYPE_SEVERITY  =  9_u32
+      TYPE_LIST      = 10_u32
+      TYPE_STRUCT    = 11_u32
+
+      # Rust `seql_ast::schema::ColumnRole` discriminants (`u32` LE).
+      ROLE_GROUP_KEY   = 0_u32
+      ROLE_AGGREGATION = 1_u32
+      ROLE_FIELD       = 2_u32
+      ROLE_COMPUTED    = 3_u32
+      ROLE_NAVIGATION  = 4_u32
+      ROLE_TRACE_GROUP = 5_u32
+      ROLE_ROW_ID      = 6_u32
+
+      MAX_TYPE_DEPTH = 64
+
+      # Encodes `FrameMetadata` into exact Rust `bincode` v1 `SeqlMetadata` bytes.
+      #
+      # When `primary_table` is supplied and matches `meta.table`, the `table`
+      # field is encoded as `None` (`0_u8`), matching Rust `sequins-flight`
+      # convention where the primary table is `None` and auxiliary tables are
+      # `Some("alias")`.
+      def encode(meta : FrameMetadata, primary_table : String? = nil) : Bytes
+        io = IO::Memory.new
+        table = effective_table(meta.table, primary_table)
+
+        case meta.kind
+        when FrameKind::Schema
+          write_u32(io, TAG_SCHEMA)
+          write_option_string(io, table)
+          write_u32(io, response_shape_to_u32(meta.shape || ResponseShape::Table))
+          cols = meta.columns || [] of ColumnDef
+          write_u64(io, cols.size.to_u64)
+          cols.each { |col| write_column_def(io, col) }
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Data
+          write_u32(io, TAG_DATA)
+          write_option_string(io, table)
+        when FrameKind::Append
+          write_u32(io, TAG_APPEND)
+          write_option_string(io, table)
+          write_u64(io, to_u64(meta.start_row_id))
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Update
+          write_u32(io, TAG_UPDATE)
+          write_option_string(io, table)
+          write_u64(io, to_u64(meta.row_id))
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Expire
+          write_u32(io, TAG_EXPIRE)
+          write_option_string(io, table)
+          write_u64(io, to_u64(meta.row_id))
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Replace
+          write_u32(io, TAG_REPLACE)
+          write_option_string(io, table)
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Heartbeat
+          write_u32(io, TAG_HEARTBEAT)
+          write_u64(io, to_u64(meta.watermark_ns))
+        when FrameKind::Complete
+          stats = meta.stats || QueryStats.new
+          write_u32(io, TAG_COMPLETE)
+          write_u64(io, to_u64(stats.execution_time_us))
+          write_u64(io, to_u64(stats.rows_scanned))
+          write_u64(io, to_u64(stats.bytes_read))
+          write_u64(io, to_u64(stats.rows_returned))
+          write_u32(io, to_u32(stats.warning_count))
+        when FrameKind::Warning
+          write_u32(io, TAG_WARNING)
+          write_u32(io, warning_code_to_u32(meta.warning_code))
+          write_string(io, meta.warning_message || "")
+        end
+
+        io.to_slice
+      end
+
+      # Decodes Rust `bincode` v1 `SeqlMetadata` bytes into `FrameMetadata`.
+      def decode(bytes : Bytes) : FrameMetadata
+        raise Error.new("Empty bincode SeqlMetadata payload") if bytes.empty?
+        reader = Reader.new(bytes)
+        tag = reader.read_u32
+
+        case tag
+        when TAG_SCHEMA
+          table = reader.read_option_string
+          shape = u32_to_response_shape(reader.read_u32)
+          columns = read_column_defs(reader, 0)
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Schema,
+            table: table,
+            shape: shape,
+            columns: columns,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_DATA
+          table = reader.read_option_string
+          FrameMetadata.new(
+            kind: FrameKind::Data,
+            table: table,
+          )
+        when TAG_APPEND
+          table = reader.read_option_string
+          start_row_id = reader.read_u64.to_i64!
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Append,
+            table: table,
+            start_row_id: start_row_id,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_UPDATE
+          table = reader.read_option_string
+          row_id = reader.read_u64.to_i64!
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Update,
+            table: table,
+            row_id: row_id,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_EXPIRE
+          table = reader.read_option_string
+          row_id = reader.read_u64.to_i64!
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Expire,
+            table: table,
+            row_id: row_id,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_REPLACE
+          table = reader.read_option_string
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Replace,
+            table: table,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_HEARTBEAT
+          watermark_ns = reader.read_u64.to_i64!
+          FrameMetadata.new(
+            kind: FrameKind::Heartbeat,
+            watermark_ns: watermark_ns,
+          )
+        when TAG_COMPLETE
+          execution_time_us = reader.read_u64.to_i64!
+          rows_scanned = reader.read_u64.to_i64!
+          bytes_read = reader.read_u64.to_i64!
+          rows_returned = reader.read_u64.to_i64!
+          warning_count = reader.read_u32.to_i64
+          stats = QueryStats.new(
+            rows_returned: rows_returned,
+            execution_time_us: execution_time_us,
+            warning_count: warning_count,
+            rows_scanned: rows_scanned,
+            bytes_read: bytes_read,
+          )
+          FrameMetadata.new(
+            kind: FrameKind::Complete,
+            stats: stats,
+          )
+        when TAG_WARNING
+          code = reader.read_u32
+          message = reader.read_string
+          FrameMetadata.new(
+            kind: FrameKind::Warning,
+            warning_code: u32_to_warning_code(code),
+            warning_message: message,
+          )
+        else
+          raise Error.new("Unknown bincode SeqlMetadata variant discriminant: #{tag}")
+        end
+      end
+
+      # Maps `ResponseShape` to its exact Rust `seql_ast::schema::ResponseShape` discriminant.
+      def response_shape_to_u32(shape : ResponseShape) : UInt32
+        case shape
+        when ResponseShape::Table         then SHAPE_TABLE
+        when ResponseShape::TimeSeries    then SHAPE_TIME_SERIES
+        when ResponseShape::Heatmap       then SHAPE_HEATMAP
+        when ResponseShape::TraceTree     then SHAPE_TRACE_TREE
+        when ResponseShape::TraceTimeline then SHAPE_TRACE_TIMELINE
+        when ResponseShape::PatternGroups then SHAPE_PATTERN_GROUPS
+        when ResponseShape::Scalar        then SHAPE_SCALAR
+        else
+          SHAPE_TABLE
+        end
+      end
+
+      # Maps a Rust `seql_ast::schema::ResponseShape` discriminant to `ResponseShape`.
+      def u32_to_response_shape(tag : UInt32) : ResponseShape
+        case tag
+        when SHAPE_TABLE          then ResponseShape::Table
+        when SHAPE_TIME_SERIES    then ResponseShape::TimeSeries
+        when SHAPE_HEATMAP        then ResponseShape::Heatmap
+        when SHAPE_TRACE_TREE     then ResponseShape::TraceTree
+        when SHAPE_TRACE_TIMELINE then ResponseShape::TraceTimeline
+        when SHAPE_PATTERN_GROUPS then ResponseShape::PatternGroups
+        when SHAPE_SCALAR         then ResponseShape::Scalar
+        else
+          raise Error.new("Unknown bincode ResponseShape discriminant: #{tag}")
+        end
+      end
+
+      # Maps a `ColumnDef#role` string to its Rust `seql_ast::schema::ColumnRole` discriminant.
+      def column_role_to_u32(role : String) : UInt32
+        case role.strip.downcase
+        when "group_key", "groupkey"     then ROLE_GROUP_KEY
+        when "aggregation"               then ROLE_AGGREGATION
+        when "field", "data"             then ROLE_FIELD
+        when "computed"                  then ROLE_COMPUTED
+        when "navigation"                then ROLE_NAVIGATION
+        when "trace_group", "tracegroup" then ROLE_TRACE_GROUP
+        when "row_id", "rowid"           then ROLE_ROW_ID
+        else
+          ROLE_FIELD
+        end
+      end
+
+      # Maps a Rust `seql_ast::schema::ColumnRole` discriminant to its canonical snake_case string.
+      def u32_to_column_role(tag : UInt32) : String
+        case tag
+        when ROLE_GROUP_KEY   then "group_key"
+        when ROLE_AGGREGATION then "aggregation"
+        when ROLE_FIELD       then "field"
+        when ROLE_COMPUTED    then "computed"
+        when ROLE_NAVIGATION  then "navigation"
+        when ROLE_TRACE_GROUP then "trace_group"
+        when ROLE_ROW_ID      then "row_id"
+        else
+          raise Error.new("Unknown bincode ColumnRole discriminant: #{tag}")
+        end
+      end
+
+      # Maps a `WarningCode` string to a Rust `u32` code.
+      # Parses numeric strings directly, maps well-known warning names, and defaults to `1_u32`.
+      def warning_code_to_u32(code : String?) : UInt32
+        return 1_u32 unless code
+        normalized = code.strip
+        if parsed = normalized.to_u32?
+          return parsed
+        end
+
+        case normalized.downcase
+        when "result_truncated", "truncated"                   then 0_u32
+        when "slow_query"                                      then 1_u32
+        when "approximate_result"                              then 2_u32
+        when "schema_resolution_fallback"                      then 3_u32
+        when "execution_error", "local_leg_error", "leg_error" then 4_u32
+        when "peer_unavailable"                                then 5_u32
+        else
+          1_u32
+        end
+      end
+
+      # Maps a Rust `u32` warning code back to a `WarningCode` string.
+      def u32_to_warning_code(code : UInt32) : String
+        case code
+        when 0_u32 then "result_truncated"
+        when 1_u32 then "slow_query"
+        when 2_u32 then "approximate_result"
+        when 3_u32 then "schema_resolution_fallback"
+        when 4_u32 then "execution_error"
+        when 5_u32 then "peer_unavailable"
+        else
+          code.to_s
+        end
+      end
+
+      # Maps a Querious `DataType` string to its top-level Rust `SeqlDataType` discriminant.
+      def data_type_tag(type_str : String) : UInt32
+        s = type_str.strip
+        lower = s.downcase
+
+        return TYPE_LIST if extract_wrapped(s, "list")
+        return TYPE_STRUCT if extract_wrapped(s, "struct")
+        if dict_inner = extract_wrapped(s, "dictionary")
+          parts = split_top_level_commas(dict_inner)
+          return parts.size >= 2 ? data_type_tag(parts[1]) : TYPE_STRING
+        end
+        return TYPE_TIMESTAMP if lower == "timestamp" || lower.starts_with?("timestamp(")
+        return TYPE_DURATION if lower == "duration" || lower.starts_with?("duration(")
+
+        case lower
+        when "string", "utf8", "utf8view", "largeutf8", "binary", "binaryview", "largebinary", "null"
+          TYPE_STRING
+        when "int64", "int32", "int16", "int8", "i64", "i32", "i16", "i8"
+          TYPE_INT64
+        when "uint64", "uint32", "uint16", "uint8", "u64", "u32", "u16", "u8"
+          TYPE_UINT64
+        when "float64", "float32", "f64", "f32", "double", "float"
+          TYPE_FLOAT64
+        when "boolean", "bool"
+          TYPE_BOOL
+        when "date32", "date64", "date"
+          TYPE_TIMESTAMP
+        when "status"
+          TYPE_STATUS
+        when "spankind", "span_kind"
+          TYPE_SPAN_KIND
+        when "severity"
+          TYPE_SEVERITY
+        else
+          TYPE_STRING
+        end
+      end
+
+      # Synthesizes a `Columnar::Schema` from decoded `ColumnDef` entries (used
+      # when decoding bincode `Schema` frames whose `data_body` is empty).
+      def schema_from_columns(columns : Array(ColumnDef)) : Columnar::Schema
+        fields = columns.map do |col|
+          Columnar::Field.new(col.name, columnar_data_type(col.data_type), nullable: true)
+        end
+        Columnar::Schema.new(fields)
+      end
+
+      # Converts a Querious or SeQL type string into a `Columnar::DataType`.
+      def columnar_data_type(type_str : String, depth : Int32 = 0) : Columnar::DataType
+        raise Error.new("DataType nesting depth exceeded") if depth > MAX_TYPE_DEPTH
+        s = type_str.strip
+        lower = s.downcase
+
+        if list_inner = extract_wrapped(s, "list")
+          elem = list_inner.empty? ? Columnar::DataType.utf8_view : columnar_data_type(list_inner, depth + 1)
+          return Columnar::DataType.list(elem)
+        end
+
+        if struct_inner = extract_wrapped(s, "struct")
+          fields = parse_struct_columns(struct_inner).map do |col|
+            {col.name, columnar_data_type(col.data_type, depth + 1)}
+          end
+          return Columnar::DataType.struct_type(fields)
+        end
+
+        if dict_inner = extract_wrapped(s, "dictionary")
+          parts = split_top_level_commas(dict_inner)
+          if parts.size >= 2
+            return Columnar::DataType.dictionary(
+              columnar_data_type(parts[0], depth + 1),
+              columnar_data_type(parts[1], depth + 1),
+            )
+          end
+          return Columnar::DataType.dictionary
+        end
+
+        if lower == "timestamp" || lower.starts_with?("timestamp(")
+          unit, tz = parse_timestamp_args(s)
+          return Columnar::DataType.timestamp(unit, tz)
+        end
+
+        if lower == "duration" || lower.starts_with?("duration(")
+          unit = parse_time_unit_arg(s)
+          return Columnar::DataType.duration(unit)
+        end
+
+        case lower
+        when "null"                 then Columnar::DataType.null
+        when "boolean", "bool"      then Columnar::DataType.boolean
+        when "int8", "i8"           then Columnar::DataType.int8
+        when "int16", "i16"         then Columnar::DataType.int16
+        when "int32", "i32"         then Columnar::DataType.int32
+        when "int64", "i64"         then Columnar::DataType.int64
+        when "uint8", "u8"          then Columnar::DataType.uint8
+        when "uint16", "u16"        then Columnar::DataType.uint16
+        when "uint32", "u32"        then Columnar::DataType.uint32
+        when "uint64", "u64"        then Columnar::DataType.uint64
+        when "float32", "f32"       then Columnar::DataType.float32
+        when "float64", "f64"       then Columnar::DataType.float64
+        when "binaryview", "binary" then Columnar::DataType.binary_view
+        when "date32"               then Columnar::DataType.date32
+        else
+          Columnar::DataType.utf8_view
+        end
+      end
+
+      private def effective_table(table : String?, primary_table : String?) : String?
+        return nil if table.nil?
+        return nil if primary_table && table == primary_table
+        table
+      end
+
+      private def to_u64(val : Int64?) : UInt64
+        return 0_u64 unless val
+        val < 0_i64 ? 0_u64 : val.to_u64
+      end
+
+      private def to_u32(val : Int64) : UInt32
+        return 0_u32 if val <= 0_i64
+        return UInt32::MAX if val >= UInt32::MAX.to_i64
+        val.to_u32
+      end
+
+      private def write_u8(io : IO, value : UInt8) : Nil
+        io.write_byte(value)
+      end
+
+      private def write_u32(io : IO, value : UInt32) : Nil
+        IO::ByteFormat::LittleEndian.encode(value, io)
+      end
+
+      private def write_u64(io : IO, value : UInt64) : Nil
+        IO::ByteFormat::LittleEndian.encode(value, io)
+      end
+
+      private def write_string(io : IO, value : String) : Nil
+        slice = value.to_slice
+        write_u64(io, slice.size.to_u64)
+        io.write(slice)
+      end
+
+      private def write_option_string(io : IO, value : String?) : Nil
+        if v = value
+          write_u8(io, 1_u8)
+          write_string(io, v)
+        else
+          write_u8(io, 0_u8)
+        end
+      end
+
+      private def write_column_def(io : IO, col : ColumnDef, depth : Int32 = 0) : Nil
+        write_string(io, col.name)
+        write_data_type(io, col.data_type, depth)
+        write_u32(io, column_role_to_u32(col.role))
+      end
+
+      private def write_data_type(io : IO, type_str : String, depth : Int32 = 0) : Nil
+        raise Error.new("Bincode DataType nesting depth exceeded") if depth > MAX_TYPE_DEPTH
+        s = type_str.strip
+
+        if list_inner = extract_wrapped(s, "list")
+          write_u32(io, TYPE_LIST)
+          write_data_type(io, list_inner.empty? ? "Utf8View" : list_inner, depth + 1)
+          return
+        end
+
+        if struct_inner = extract_wrapped(s, "struct")
+          cols = parse_struct_columns(struct_inner)
+          write_u32(io, TYPE_STRUCT)
+          write_u64(io, cols.size.to_u64)
+          cols.each { |c| write_column_def(io, c, depth + 1) }
+          return
+        end
+
+        if dict_inner = extract_wrapped(s, "dictionary")
+          parts = split_top_level_commas(dict_inner)
+          if parts.size >= 2
+            write_data_type(io, parts[1], depth + 1)
+          else
+            write_u32(io, TYPE_STRING)
+          end
+          return
+        end
+
+        write_u32(io, data_type_tag(s))
+      end
+
+      private def read_column_defs(reader : Reader, depth : Int32) : Array(ColumnDef)
+        count = reader.read_u64
+        # Each ColumnDef requires at least 8 (name len) + 4 (data_type) + 4 (role) = 16 bytes.
+        if count > (reader.remaining // 16).to_u64
+          raise Error.new("Truncated bincode ColumnDef vector: count #{count} exceeds remaining #{reader.remaining} bytes")
+        end
+        Array(ColumnDef).new(count.to_i32) { read_column_def(reader, depth) }
+      end
+
+      private def read_column_def(reader : Reader, depth : Int32) : ColumnDef
+        name = reader.read_string
+        data_type = read_data_type(reader, depth)
+        role = u32_to_column_role(reader.read_u32)
+        ColumnDef.new(name, data_type, role)
+      end
+
+      private def read_data_type(reader : Reader, depth : Int32) : String
+        raise Error.new("Bincode DataType nesting depth exceeded") if depth > MAX_TYPE_DEPTH
+        tag = reader.read_u32
+        case tag
+        when TYPE_STRING    then "Utf8View"
+        when TYPE_INT64     then "Int64"
+        when TYPE_UINT64    then "UInt64"
+        when TYPE_FLOAT64   then "Float64"
+        when TYPE_BOOL      then "Boolean"
+        when TYPE_TIMESTAMP then "Timestamp(Nanosecond)"
+        when TYPE_DURATION  then "Duration(Nanosecond)"
+        when TYPE_STATUS    then "Status"
+        when TYPE_SPAN_KIND then "SpanKind"
+        when TYPE_SEVERITY  then "Severity"
+        when TYPE_LIST
+          inner = read_data_type(reader, depth + 1)
+          "List<#{inner}>"
+        when TYPE_STRUCT
+          cols = read_column_defs(reader, depth + 1)
+          inner = cols.map { |c| "#{c.name}: #{c.data_type}" }.join(", ")
+          "Struct<#{inner}>"
+        else
+          raise Error.new("Unknown bincode SeqlDataType discriminant: #{tag}")
+        end
+      end
+
+      # Extracts the inner content of `Prefix<...>` or `Prefix(...)` (case-insensitive).
+      private def extract_wrapped(s : String, prefix : String) : String?
+        lower = s.downcase
+        return nil unless lower.starts_with?(prefix)
+        rest = s[prefix.size..]
+        if rest.starts_with?('<') && rest.ends_with?('>')
+          rest[1...-1].strip
+        elsif rest.starts_with?('(') && rest.ends_with?(')')
+          rest[1...-1].strip
+        else
+          nil
+        end
+      end
+
+      private def split_top_level_commas(inner : String) : Array(String)
+        result = [] of String
+        return result if inner.empty?
+
+        depth = 0
+        start = 0
+        inner.each_char_with_index do |ch, idx|
+          case ch
+          when '<', '('
+            depth += 1
+          when '>', ')'
+            depth -= 1 if depth > 0
+          when ','
+            if depth == 0
+              part = inner[start...idx].strip
+              result << part unless part.empty?
+              start = idx + 1
+            end
+          end
+        end
+        tail = inner[start..].strip
+        result << tail unless tail.empty?
+        result
+      end
+
+      private def parse_struct_columns(inner : String) : Array(ColumnDef)
+        split_top_level_commas(inner).map do |entry|
+          parts = entry.split(':', 2)
+          if parts.size == 2
+            ColumnDef.new(parts[0].strip, parts[1].strip, "field")
+          else
+            ColumnDef.new(entry.strip, "Utf8View", "field")
+          end
+        end
+      end
+
+      private def parse_time_unit(token : String) : Columnar::TimeUnit
+        case token.strip.downcase
+        when "second", "s", "sec"         then Columnar::TimeUnit::Second
+        when "millisecond", "ms", "milli" then Columnar::TimeUnit::Millisecond
+        when "microsecond", "us", "micro" then Columnar::TimeUnit::Microsecond
+        when "nanosecond", "ns", "nano"   then Columnar::TimeUnit::Nanosecond
+        else
+          Columnar::TimeUnit::Nanosecond
+        end
+      end
+
+      private def parse_time_unit_arg(s : String) : Columnar::TimeUnit
+        if inner = extract_wrapped(s, "duration")
+          parts = split_top_level_commas(inner)
+          return parse_time_unit(parts[0]) unless parts.empty?
+        end
+        Columnar::TimeUnit::Nanosecond
+      end
+
+      private def parse_timestamp_args(s : String) : {Columnar::TimeUnit, String?}
+        if inner = extract_wrapped(s, "timestamp")
+          parts = split_top_level_commas(inner)
+          unit = parts.empty? ? Columnar::TimeUnit::Nanosecond : parse_time_unit(parts[0])
+          tz = if parts.size >= 2
+                 raw = parts[1].strip
+                 raw = raw[1...-1] if raw.size >= 2 && raw.starts_with?('"') && raw.ends_with?('"')
+                 raw.empty? || raw == "nil" || raw == "None" ? nil : raw
+               end
+          return {unit, tz}
+        end
+        {Columnar::TimeUnit::Nanosecond, nil}
+      end
+
+      private class Reader
+        def initialize(@bytes : Bytes, @pos : Int32 = 0)
+        end
+
+        def remaining : Int32
+          @bytes.size - @pos
+        end
+
+        def read_u8 : UInt8
+          ensure_available(1)
+          v = @bytes[@pos]
+          @pos += 1
+          v
+        end
+
+        def read_u32 : UInt32
+          ensure_available(4)
+          v = IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[@pos, 4])
+          @pos += 4
+          v
+        end
+
+        def read_u64 : UInt64
+          ensure_available(8)
+          v = IO::ByteFormat::LittleEndian.decode(UInt64, @bytes[@pos, 8])
+          @pos += 8
+          v
+        end
+
+        def read_string : String
+          len = read_u64
+          if len > remaining.to_u64
+            raise Error.new("Truncated bincode string: expected #{len} bytes, only #{remaining} remaining")
+          end
+          len_i32 = len.to_i32
+          str = String.new(@bytes[@pos, len_i32])
+          @pos += len_i32
+          str
+        end
+
+        def read_option_string : String?
+          tag = read_u8
+          case tag
+          when 0_u8 then nil
+          when 1_u8 then read_string
+          else
+            raise Error.new("Invalid bincode Option tag: #{tag}")
+          end
+        end
+
+        private def ensure_available(n : Int32) : Nil
+          if remaining < n
+            raise Error.new("Unexpected EOF in bincode payload: need #{n} bytes, only #{remaining} remaining")
+          end
+        end
+      end
+    end
+  end
+end
