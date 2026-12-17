@@ -406,5 +406,250 @@ module Querious
         out_stream
       end
     end
+
+    # Thread-safe bounded ring-buffer replay log storing retained `LiveFrame`s
+    # tagged with monotonically increasing `seq_id : UInt64` cursors so clients
+    # can reconnect after network blips or deploys via `resume_from_seq` without
+    # missing updates.
+    #
+    # Ownership:
+    # - `#append(frame)` assigns the next `seq_id` on `frame`, retains a copy
+    #   inside the ring buffer, evicts and deterministically `#release`s the
+    #   oldest frame when capacity is exceeded, and returns the assigned `seq_id`.
+    # - `#replay_from(seq)` returns newly retained `LiveFrame`s owned by caller.
+    # - `#close` / `#clear` deterministically `#release`s every buffered frame.
+    class LiveReplayBuffer
+      getter capacity : Int32
+
+      @mutex = Mutex.new
+      @ring : Deque(LiveFrame)
+      @next_seq : UInt64 = 1_u64
+      @evicted_count : UInt64 = 0_u64
+      @closed = Atomic(Bool).new(false)
+
+      def initialize(@capacity : Int32 = 1024)
+        raise ArgumentError.new("LiveReplayBuffer capacity must be >= 1") if @capacity < 1
+        @ring = Deque(LiveFrame).new(@capacity)
+      end
+
+      def size : Int32
+        @mutex.synchronize { @ring.size }
+      end
+
+      def latest_seq_id : UInt64
+        @mutex.synchronize { @next_seq > 1_u64 ? @next_seq - 1_u64 : 0_u64 }
+      end
+
+      def oldest_seq_id : UInt64?
+        @mutex.synchronize { @ring.first?.try(&.seq_id) }
+      end
+
+      # Assigns a monotonic `seq_id` to `frame` (unless already assigned and
+      # strictly advancing), retains a copy in the ring buffer, evicts & releases
+      # the oldest frame if full, and returns the assigned `seq_id`.
+      def append(frame : LiveFrame) : UInt64
+        raise Error.new("LiveReplayBuffer is closed") if @closed.get
+        evicted : LiveFrame? = nil
+        assigned = @mutex.synchronize do
+          seq = @next_seq
+          @next_seq += 1_u64
+          frame.assign_seq_id(seq)
+          copy = frame.retain
+
+          if @ring.size >= @capacity
+            evicted = @ring.shift
+            @evicted_count += 1_u64
+          end
+          @ring.push(copy)
+          seq
+        end
+        evicted.try(&.release)
+        assigned
+      end
+
+      # Returns `{frames, gap_detected}` containing retained copies of all buffered
+      # frames with `seq_id > resume_from_seq`. `gap_detected` is `true` when
+      # frames newer than `resume_from_seq` were already evicted from the ring buffer.
+      def replay_from(resume_from_seq : UInt64) : {Array(LiveFrame), Bool}
+        @mutex.synchronize do
+          oldest = @ring.first?.try(&.seq_id)
+          gap = if oldest
+                  @evicted_count > 0_u64 && resume_from_seq + 1_u64 < oldest
+                else
+                  false
+                end
+
+          out = [] of LiveFrame
+          begin
+            @ring.each do |f|
+              if (s = f.seq_id) && s > resume_from_seq
+                out << f.retain
+              end
+            end
+            {out, gap}
+          rescue ex
+            out.each(&.release)
+            raise ex
+          end
+        end
+      end
+
+      # Builds a `LiveStream` replaying buffered frames after `resume_from_seq`
+      # (emitting a `Warning("replay_gap", ...)` if frames were evicted) and then
+      # seamlessly forwarding any live frames from `live_tail` with `seq_id`
+      # strictly greater than the last replayed cursor.
+      def replay_stream(
+        resume_from_seq : UInt64? = nil,
+        live_tail : LiveStream? = nil,
+        capacity : Int32 = 16,
+      ) : LiveStream
+        cursor = resume_from_seq || 0_u64
+        replayed, gap = replay_from(cursor)
+        cancel = CancellationToken.new
+        on_close = -> do
+          live_tail.try(&.close)
+          nil
+        end
+
+        LiveStream.spawn(capacity, cancel, on_close: on_close) do |sender|
+          last_sent = cursor
+          begin
+            if gap
+              sender.send(LiveFrame.warning(
+                "replay_gap",
+                "Requested resume_from_seq=#{cursor} predates oldest buffered seq_id=#{oldest_seq_id}"
+              ))
+            end
+
+            replayed.each_with_index do |frame, idx|
+              if (s = frame.seq_id) && s > last_sent
+                last_sent = s
+              end
+              unless sender.send(frame)
+                ((idx + 1)...replayed.size).each { |j| replayed[j].release }
+                break
+              end
+            end
+            replayed.clear
+
+            if tail = live_tail
+              while (frame = tail.next_frame)
+                if (s = frame.seq_id) && s <= last_sent
+                  frame.release
+                  next
+                end
+                if s = frame.seq_id
+                  last_sent = s
+                end
+                break unless sender.send(frame)
+              end
+            end
+          ensure
+            replayed.each(&.release)
+            live_tail.try(&.close)
+          end
+        end
+      end
+
+      def clear : Nil
+        frames = @mutex.synchronize do
+          list = @ring.to_a
+          @ring.clear
+          list
+        end
+        frames.each(&.release)
+      end
+
+      def close : Nil
+        return if @closed.swap(true)
+        clear
+      end
+    end
+
+    # Multi-subscriber live publisher backed by a `LiveReplayBuffer` so clients
+    # can connect fresh or reconnect with `resume_from_seq : UInt64?` and
+    # receive missed frames seamlessly followed by live updates.
+    class ResumableLiveHub
+      getter replay_buffer : LiveReplayBuffer
+
+      @mutex = Mutex.new
+      @subscribers = {} of UInt64 => LiveStreamSender
+      @next_sub_id = Atomic(UInt64).new(0_u64)
+      @closed = Atomic(Bool).new(false)
+
+      def initialize(replay_capacity : Int32 = 1024)
+        @replay_buffer = LiveReplayBuffer.new(replay_capacity)
+      end
+
+      # Publishes `frame` to the replay buffer (assigning monotonic `seq_id`) and
+      # fans retained copies out to all active subscribers. Takes ownership of `frame`.
+      def publish(frame : LiveFrame) : UInt64
+        if @closed.get
+          frame.release
+          raise Error.new("ResumableLiveHub is closed")
+        end
+
+        seq = @replay_buffer.append(frame)
+        subs = @mutex.synchronize { @subscribers.to_a }
+        dead_ids = [] of UInt64
+
+        begin
+          subs.each do |sub_id, sender|
+            copy = frame.retain
+            unless sender.send(copy)
+              dead_ids << sub_id
+            end
+          end
+        ensure
+          frame.release
+        end
+
+        unless dead_ids.empty?
+          @mutex.synchronize do
+            dead_ids.each { |id| @subscribers.delete(id) }
+          end
+        end
+
+        seq
+      end
+
+      # Subscribes a client stream, optionally resuming from `resume_from_seq`.
+      def subscribe(
+        resume_from_seq : UInt64? = nil,
+        capacity : Int32 = 16,
+      ) : LiveStream
+        sub_id = @next_sub_id.add(1_u64) + 1_u64
+        live_cancel = CancellationToken.new
+        live_sender, live_stream = LiveStream.pipe(capacity, live_cancel, on_close: -> {
+          @mutex.synchronize { @subscribers.delete(sub_id) }
+          nil
+        })
+
+        @mutex.synchronize do
+          if @closed.get
+            live_sender.finish
+          else
+            @subscribers[sub_id] = live_sender
+          end
+        end
+
+        if cursor = resume_from_seq
+          @replay_buffer.replay_stream(resume_from_seq: cursor, live_tail: live_stream, capacity: capacity)
+        else
+          live_stream
+        end
+      end
+
+      def close : Nil
+        return if @closed.swap(true)
+        subs = @mutex.synchronize do
+          list = @subscribers.values
+          @subscribers.clear
+          list
+        end
+        subs.each(&.finish)
+        @replay_buffer.close
+      end
+    end
   end
 end

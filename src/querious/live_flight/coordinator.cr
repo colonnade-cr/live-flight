@@ -9,19 +9,176 @@ module Querious
     # Execution topology:
     # - Launches `local_cold` ONCE (when present, e.g. shared cold object-store scan)
     # - Launches `local_hot` on this node
-    # - Launches one concurrent fiber per peer in `membership.live_peers` calling
-    #   `remote_hot.call(peer)` guarded by `leg_timeout`
+    # - Launches one concurrent fiber per peer in `membership.live_peers` (or
+    #   role-filtered via `live_peers_with_role`) calling `remote_hot.call(peer)`
+    #   or pooled streaming `FlightClientPool#do_get` guarded by `leg_timeout`
+    # - Propagates `tenant_id` (`x-tenant-id`), `auth_token` (`authorization`),
+    #   and custom headers across all cluster scatter-gather legs
     # - Converts remote peer errors or timeouts into `FrameKind::Warning`
     #   (`warning_code: "peer_unavailable"`) so healthy peers still deliver partial results
     # - Merges all legs via `StreamMultiplexer.merge_legs`
     class ClusterQueryCoordinator
       getter membership : Cluster::ClusterMembership
       getter leg_timeout : Time::Span
+      getter client_pool : Flight::FlightClientPool
+      getter tenant_id : String?
+      getter auth_token : String?
+      getter headers : Hash(String, String)
+
+      @owns_pool : Bool
 
       def initialize(
         @membership : Cluster::ClusterMembership,
         @leg_timeout : Time::Span = 30.seconds,
+        client_pool : Flight::FlightClientPool? = nil,
+        @tenant_id : String? = nil,
+        @auth_token : String? = nil,
+        headers : Hash(String, String) = {} of String => String,
       )
+        @headers = headers.dup
+        if cp = client_pool
+          @client_pool = cp
+          @owns_pool = false
+        else
+          @client_pool = Flight::FlightClientPool.new(
+            auth_token: @auth_token,
+            headers: build_leg_headers,
+            read_timeout: @leg_timeout,
+            write_timeout: @leg_timeout,
+          )
+          @owns_pool = true
+        end
+      end
+
+      def close : Nil
+        @client_pool.close if @owns_pool
+      end
+
+      # Builds effective HTTP/2 headers for a remote scatter-gather leg, merging
+      # coordinator defaults with per-query overrides (`tenant_id`, `auth_token`, `headers`).
+      def build_leg_headers(
+        tenant_id : String? = nil,
+        auth_token : String? = nil,
+        headers : Hash(String, String)? = nil,
+      ) : Hash(String, String)
+        merged = {} of String => String
+        @headers.each { |k, v| merged[k.downcase] = v }
+
+        eff_tenant = tenant_id || @tenant_id
+        merged["x-tenant-id"] = eff_tenant if eff_tenant
+
+        eff_tok = auth_token || @auth_token
+        if eff_tok
+          merged["authorization"] = eff_tok.starts_with?("Bearer ") ? eff_tok : "Bearer #{eff_tok}"
+        end
+
+        if extra = headers
+          extra.each { |k, v| merged[k.downcase] = v }
+        end
+
+        merged
+      end
+
+      # Parses a peer's `query_addr` (e.g. `"127.0.0.1:8815"` or `"grpc://127.0.0.1:8815"`)
+      # into `{host, port}`.
+      def self.parse_peer_addr(addr : String) : {String, Int32}
+        cleaned = addr.sub(/\Agrpc(?:\+tls)?:\/\//, "")
+        colon = cleaned.rindex(':') || raise Error.new("Invalid peer query_addr #{addr.inspect}: missing port")
+        host = cleaned[0...colon]
+        port = cleaned[(colon + 1)..].to_i? || raise Error.new("Invalid peer port in #{addr.inspect}")
+        {host, port}
+      end
+
+      # Streams a single remote peer leg via the shared `FlightClientPool`
+      # (no per-query TCP socket creation!), propagating tenant/auth headers.
+      def remote_flight_leg(
+        peer : Cluster::PeerInfo,
+        ticket : Flight::Ticket,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        tenant_id : String? = nil,
+        auth_token : String? = nil,
+        headers : Hash(String, String)? = nil,
+        capacity : Int32 = 16,
+      ) : LiveStream
+        host, port = self.class.parse_peer_addr(peer.query_addr)
+        leg_headers = build_leg_headers(tenant_id: tenant_id, auth_token: auth_token, headers: headers)
+        cancel = CancellationToken.new
+        batch_stream = @client_pool.do_get(host, port, ticket, pool, headers: leg_headers)
+
+        on_close = -> do
+          batch_stream.close
+          nil
+        end
+
+        LiveStream.spawn(capacity, cancel, on_close: on_close) do |sender|
+          start = Time.instant
+          rows = 0_i64
+          begin
+            next unless sender.send(LiveFrame.schema(batch_stream.schema))
+            batch_stream.each_batch do |batch|
+              rows += batch.row_count.to_i64
+              unless sender.send(LiveFrame.data(batch))
+                break
+              end
+            end
+            elapsed_us = (Time.instant - start).total_microseconds.to_i64
+            sender.send(LiveFrame.complete(QueryStats.new(rows_returned: rows, execution_time_us: elapsed_us)))
+          ensure
+            batch_stream.close
+          end
+        end
+      end
+
+      # Runs a pooled Flight scatter-gather across `membership` peers (optionally
+      # filtered by `role`, e.g. `Cluster::NodeRole::Ingester`) propagating
+      # `tenant_id`, `auth_token`, and custom headers.
+      def scatter_gather_flight(
+        ticket : Flight::Ticket,
+        live : Bool = false,
+        local_cold : Proc(LiveStream)? = nil,
+        local_hot : Proc(LiveStream)? = nil,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        tenant_id : String? = nil,
+        auth_token : String? = nil,
+        headers : Hash(String, String)? = nil,
+        role : Cluster::NodeRole? = nil,
+        capacity : Int32 = 16,
+      ) : LiveStream
+        remote_fn = ->(peer : Cluster::PeerInfo) : LiveStream {
+          remote_flight_leg(
+            peer,
+            ticket,
+            pool: pool,
+            tenant_id: tenant_id,
+            auth_token: auth_token,
+            headers: headers,
+            capacity: capacity,
+          )
+        }
+
+        if lh = local_hot
+          scatter_gather(
+            live: live,
+            local_cold: local_cold,
+            local_hot: lh,
+            remote_hot: remote_fn,
+            capacity: capacity,
+            tenant_id: tenant_id,
+            auth_token: auth_token,
+            headers: headers,
+            role: role,
+          )
+        else
+          legs = [] of LiveStream
+          if cold = local_cold
+            legs << wrap_local_leg("local_cold", live, cold, capacity)
+          end
+          peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
+          peers.each do |peer|
+            legs << wrap_remote_leg(peer, live, remote_fn, capacity)
+          end
+          StreamMultiplexer.merge_legs(legs, live: live, capacity: capacity)
+        end
       end
 
       def scatter_gather(
@@ -30,17 +187,23 @@ module Querious
         local_hot : Proc(LiveStream),
         remote_hot : Proc(Cluster::PeerInfo, LiveStream),
         capacity : Int32 = 16,
+        tenant_id : String? = nil,
+        auth_token : String? = nil,
+        headers : Hash(String, String)? = nil,
+        role : Cluster::NodeRole? = nil,
       ) : LiveStream
         legs = [] of LiveStream
+        leg_headers = build_leg_headers(tenant_id: tenant_id, auth_token: auth_token, headers: headers)
 
         if cold = local_cold
-          legs << wrap_local_leg("local_cold", live, cold, capacity)
+          legs << wrap_local_leg("local_cold", live, cold, capacity, leg_headers)
         end
 
-        legs << wrap_local_leg("local_hot", live, local_hot, capacity)
+        legs << wrap_local_leg("local_hot", live, local_hot, capacity, leg_headers)
 
-        @membership.live_peers.each do |peer|
-          legs << wrap_remote_leg(peer, live, remote_hot, capacity)
+        peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
+        peers.each do |peer|
+          legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
         end
 
         StreamMultiplexer.merge_legs(legs, live: live, capacity: capacity)
@@ -84,6 +247,7 @@ module Querious
         live : Bool,
         provider : Proc(LiveStream),
         capacity : Int32,
+        leg_headers : Hash(String, String) = {} of String => String,
       ) : LiveStream
         holder = LegStreamHolder.new
         cancel = CancellationToken.new
@@ -91,7 +255,13 @@ module Querious
 
         LiveStream.spawn(capacity, cancel, on_close: on_close) do |sender|
           begin
-            leg_stream = provider.call
+            leg_stream = if leg_headers.empty?
+                           provider.call
+                         else
+                           Flight::RequestContext.with_current(Flight::RequestContext.new(leg_headers)) do
+                             provider.call
+                           end
+                         end
             unless holder.attach(leg_stream)
               next
             end
@@ -115,6 +285,7 @@ module Querious
         live : Bool,
         remote_hot : Proc(Cluster::PeerInfo, LiveStream),
         capacity : Int32,
+        leg_headers : Hash(String, String) = {} of String => String,
       ) : LiveStream
         holder = LegStreamHolder.new
         cancel = CancellationToken.new
@@ -133,7 +304,13 @@ module Querious
 
           spawn do
             begin
-              ps = remote_hot.call(peer)
+              ps = if leg_headers.empty?
+                     remote_hot.call(peer)
+                   else
+                     Flight::RequestContext.with_current(Flight::RequestContext.new(leg_headers)) do
+                       remote_hot.call(peer)
+                     end
+                   end
               if cancel.cancelled?
                 ps.close
               else

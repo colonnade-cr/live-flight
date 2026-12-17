@@ -1223,5 +1223,236 @@ describe Querious::LiveFlight do
         end
       end
     end
+
+    it "uses pooled FlightClientPool connections and propagates tenant_id and auth headers across scatter_gather_flight" do
+      with_checked_pool do |pool|
+        ctx = Fiber::ExecutionContext::Parallel.new("live-pool-coord", maximum: 2)
+        schema = make_sample_schema
+
+        # Remote peer FlightServer checking Bearer token and x-tenant-id header!
+        seen_tenants = [] of String
+        seen_mutex = Mutex.new
+        peer_session = Session.new(RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+        peer_batch = make_sample_batch(schema, pool, [10_i64, 20_i64], ["peer-svc", "peer-svc"], [5.5, 6.5])
+        peer_tbl = peer_session.register_batches("events", schema, [peer_batch])
+
+        peer_service = Flight::QueriousFlightService.new(peer_session)
+        auth_cb = ->(hdrs : Hash(String, String)) : Flight::AuthContext? do
+          return nil unless hdrs["authorization"]? == "Bearer cluster-tok"
+          if tid = hdrs["x-tenant-id"]?
+            seen_mutex.synchronize { seen_tenants << tid }
+          end
+          Flight::AuthContext.new("coordinator", tenant_id: hdrs["x-tenant-id"]?)
+        end
+        peer_server = Flight::FlightServer.new(
+          peer_service,
+          host: "127.0.0.1",
+          port: 0,
+          pool: pool,
+          exec_ctx: ctx,
+          auth_context_handler: auth_cb,
+        )
+        peer_server.start
+
+        node_a = Cluster::ClusterMembership.join(Cluster::ClusterConfig.new(
+          node_id: "coord-a",
+          cluster_id: "live-pool-cluster",
+          gossip_listen_addr: "127.0.0.1:0",
+          query_addr: "127.0.0.1:19999",
+          gossip_interval: 20.milliseconds,
+          role: Cluster::NodeRole::QueryWorker,
+        ))
+        node_b = Cluster::ClusterMembership.join(Cluster::ClusterConfig.new(
+          node_id: "ingester-b",
+          cluster_id: "live-pool-cluster",
+          gossip_listen_addr: "127.0.0.1:0",
+          query_addr: "127.0.0.1:#{peer_server.port}",
+          seeds: Cluster::SeedSource.static([node_a.gossip_addr]),
+          gossip_interval: 20.milliseconds,
+          role: Cluster::NodeRole::Ingester,
+        ))
+
+        begin
+          50.times do
+            break if node_a.live_peers_with_role(Cluster::NodeRole::Ingester).size == 1
+            sleep 10.milliseconds
+          end
+          node_a.live_peers_with_role(Cluster::NodeRole::Ingester).size.should eq(1)
+
+          coord = ClusterQueryCoordinator.new(
+            node_a,
+            leg_timeout: 5.seconds,
+            tenant_id: "tenant-default",
+            auth_token: "cluster-tok",
+          )
+          begin
+            # Run 2 queries over scatter_gather_flight and verify connection pooling + per-query tenant override
+            ["tenant-alpha", "tenant-beta"].each do |tid|
+              stream = coord.scatter_gather_flight(
+                ticket: Flight::Ticket.new("sql:SELECT id, service, latency_ms FROM events"),
+                live: false,
+                pool: pool,
+                tenant_id: tid,
+                role: Cluster::NodeRole::Ingester,
+              )
+              frames = stream.collect_frames
+              begin
+                ids = [] of Int64
+                frames.each do |f|
+                  if f.kind.data? && (b = f.batch)
+                    arr = b[0].as(Columnar::Int64Array)
+                    arr.length.times { |i| ids << arr[i].not_nil! }
+                  end
+                end
+                ids.sort!.should eq([10_i64, 20_i64])
+                frames.count(&.kind.warning?).should eq(0)
+              ensure
+                frames.each(&.release)
+              end
+            end
+
+            # Pooled connection must be checked back in and reused!
+            coord.client_pool.idle_count("127.0.0.1", peer_server.port).should eq(1)
+            seen_mutex.synchronize { seen_tenants.dup }.should eq(["tenant-alpha", "tenant-beta"])
+          ensure
+            coord.close
+          end
+        ensure
+          node_b.shutdown
+          node_a.shutdown
+          peer_server.stop
+          peer_tbl.release
+        end
+      end
+    end
+  end
+
+  describe "Sequence Cursors, LiveReplayBuffer, & Schema-Once Streaming Framing" do
+    it "assigns monotonic seq_id cursors, replays missed frames on reconnect, and signals replay_gap on eviction with zero leaks" do
+      with_checked_pool do |pool|
+        schema = make_sample_schema
+        hub = ResumableLiveHub.new(replay_capacity: 3)
+        begin
+          # Publish 5 frames into a ring buffer of capacity 3 (frames 1 & 2 evicted and released!)
+          seqs = (1_i64..5_i64).map do |i|
+            b = make_sample_batch(schema, pool, [i], ["svc-#{i}"], [i.to_f64])
+            hub.publish(LiveFrame.append(b, start_row_id: i))
+          end
+          seqs.should eq([1_u64, 2_u64, 3_u64, 4_u64, 5_u64])
+          hub.replay_buffer.size.should eq(3)
+          hub.replay_buffer.oldest_seq_id.should eq(3_u64)
+          hub.replay_buffer.latest_seq_id.should eq(5_u64)
+
+          # Reconnect with resume_from_seq = 3 -> gets seq 4, 5 without gap + subsequent live frame 6!
+          sub = hub.subscribe(resume_from_seq: 3_u64, capacity: 8)
+          b6 = make_sample_batch(schema, pool, [6_i64], ["svc-6"], [6.0])
+          hub.publish(LiveFrame.append(b6, start_row_id: 6_i64)).should eq(6_u64)
+
+          received_seqs = [] of UInt64
+          received_ids = [] of Int64
+          begin
+            3.times do
+              f = sub.next_frame.not_nil!
+              begin
+                f.kind.should eq(FrameKind::Append)
+                received_seqs << f.seq_id.not_nil!
+                received_ids << f.batch.not_nil![0].as(Columnar::Int64Array)[0].not_nil!
+              ensure
+                f.release
+              end
+            end
+          ensure
+            sub.close
+          end
+          received_seqs.should eq([4_u64, 5_u64, 6_u64])
+          received_ids.should eq([4_i64, 5_i64, 6_i64])
+
+          # Reconnect with stale cursor resume_from_seq = 1 -> emits replay_gap warning + remaining buffered [4, 5, 6]
+          stale_sub = hub.subscribe(resume_from_seq: 1_u64, capacity: 8)
+          begin
+            w = stale_sub.next_frame.not_nil!
+            w.kind.should eq(FrameKind::Warning)
+            w.metadata.warning_code.should eq("replay_gap")
+            w.release
+
+            f_next = stale_sub.next_frame.not_nil!
+            f_next.seq_id.should eq(4_u64)
+            f_next.release
+          ensure
+            stale_sub.close
+          end
+        ensure
+          hub.close
+        end
+      end
+    end
+
+    it "encodes Arrow schema once per stream via LiveStreamEncoder/Decoder and shrinks delta frames for JSON & Bincode" do
+      with_checked_pool do |pool|
+        schema_v1 = make_sample_schema
+        schema_v2 = Columnar::Schema.new([
+          Columnar::Field.new("id", Columnar::DataType.int64, nullable: false),
+          Columnar::Field.new("service", Columnar::DataType.utf8_view, nullable: true),
+          Columnar::Field.new("latency_ms", Columnar::DataType.float64, nullable: false),
+          Columnar::Field.new("region", Columnar::DataType.utf8_view, nullable: false),
+        ])
+
+        [WireFormat::Json, WireFormat::Bincode].each do |fmt|
+          encoder = LiveStreamEncoder.new
+          decoder = LiveStreamDecoder.new
+
+          # 1. Schema frame establishes schema on stream
+          sf = LiveFrame.schema(schema_v1, shape: ResponseShape::Table, seq_id: 1_u64)
+          sf_fd = encoder.encode(sf, pool, wire_format: fmt)
+          sf_dec = decoder.decode(Flight::FlightData.from_proto(sf_fd.to_proto), pool)
+          sf_dec.kind.should eq(FrameKind::Schema)
+          sf_dec.seq_id.should eq(1_u64) if fmt.json?
+          sf_dec.release
+          sf.release
+
+          # 2. Delta Append frame reuses cached schema (NO Schema FlatBuffer repeated!)
+          b1 = make_sample_batch(schema_v1, pool, [10_i64, 20_i64], ["api", "db"], [1.5, 2.5])
+          af1 = LiveFrame.append(b1, start_row_id: 1_i64, seq_id: 2_u64)
+          full_fd = af1.to_flight_data(pool, wire_format: fmt)
+          delta_fd = encoder.encode(af1, pool, wire_format: fmt)
+
+          # Schema-once frame MUST be strictly smaller than full self-contained frame!
+          delta_fd.data_body.size.should be < full_fd.data_body.size
+
+          dec1 = decoder.decode(Flight::FlightData.from_proto(delta_fd.to_proto), pool)
+          begin
+            dec1.kind.should eq(FrameKind::Append)
+            dec1.seq_id.should eq(2_u64) if fmt.json?
+            rb = dec1.batch.not_nil!
+            rb.row_count.should eq(2)
+            rb[0].as(Columnar::Int64Array).to_a.should eq([10_i64, 20_i64])
+            rb[1].as(Columnar::Utf8ViewArray).to_a.should eq(["api", "db"])
+          ensure
+            dec1.release
+            af1.release
+          end
+
+          # 3. Schema evolution: sending a batch with schema_v2 automatically re-emits Schema + RecordBatch!
+          b2 = Columnar::RecordBatch.new(schema_v2, [
+            Columnar::Int64Array.from_values([30_i64], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Utf8ViewArray.from_nullable(["edge"], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Float64Array.from_values([3.5], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Utf8ViewArray.from_values(["us-east"], pool: pool).as(Columnar::ColumnArray),
+          ])
+          af2 = LiveFrame.replace(b2, seq_id: 3_u64)
+          fd2 = encoder.encode(af2, pool, wire_format: fmt)
+          dec2 = decoder.decode(Flight::FlightData.from_proto(fd2.to_proto), pool)
+          begin
+            dec2.kind.should eq(FrameKind::Replace)
+            rb2 = dec2.batch.not_nil!
+            rb2.schema.column_names.should eq(["id", "service", "latency_ms", "region"])
+            rb2[3].as(Columnar::Utf8ViewArray)[0].should eq("us-east")
+          ensure
+            dec2.release
+            af2.release
+          end
+        end
+      end
+    end
   end
 end

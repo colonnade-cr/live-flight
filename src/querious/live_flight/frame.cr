@@ -93,6 +93,8 @@ module Querious
       getter warning_message : String? = nil
       @[JSON::Field(emit_null: false)]
       getter stats : QueryStats? = nil
+      @[JSON::Field(emit_null: false)]
+      getter seq_id : UInt64? = nil
 
       def initialize(
         @kind : FrameKind,
@@ -105,7 +107,24 @@ module Querious
         @warning_code : String? = nil,
         @warning_message : String? = nil,
         @stats : QueryStats? = nil,
+        @seq_id : UInt64? = nil,
       )
+      end
+
+      def with_seq_id(seq_id : UInt64) : FrameMetadata
+        FrameMetadata.new(
+          kind: @kind,
+          table: @table,
+          shape: @shape,
+          columns: @columns,
+          watermark_ns: @watermark_ns,
+          start_row_id: @start_row_id,
+          row_id: @row_id,
+          warning_code: @warning_code,
+          warning_message: @warning_message,
+          stats: @stats,
+          seq_id: seq_id,
+        )
       end
 
       def to_json_bytes : Bytes
@@ -145,6 +164,22 @@ module Querious
         @metadata.table
       end
 
+      def seq_id : UInt64?
+        @metadata.seq_id
+      end
+
+      # Assigns a monotonic sequence cursor in-place on this frame's metadata.
+      def assign_seq_id(seq_id : UInt64) : self
+        @metadata = @metadata.with_seq_id(seq_id)
+        self
+      end
+
+      # Returns a new retained `LiveFrame` carrying `seq_id`.
+      def with_seq_id(seq_id : UInt64) : LiveFrame
+        raise Error.new("Cannot copy a released LiveFrame") if @released.get
+        LiveFrame.new(@metadata.with_seq_id(seq_id), @schema, @batch.try(&.retain))
+      end
+
       def released? : Bool
         @released.get
       end
@@ -156,6 +191,7 @@ module Querious
         table : String? = nil,
         columns : Array(ColumnDef)? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Schema,
@@ -163,6 +199,7 @@ module Querious
           shape: shape,
           columns: columns,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta, schema: schema)
       end
@@ -172,12 +209,14 @@ module Querious
         table : String? = nil,
         start_row_id : Int64? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Data,
           table: table,
           start_row_id: start_row_id,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta, schema: batch.schema, batch: batch)
       end
@@ -187,12 +226,14 @@ module Querious
         table : String? = nil,
         start_row_id : Int64? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Append,
           table: table,
           start_row_id: start_row_id,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta, schema: batch.schema, batch: batch)
       end
@@ -202,12 +243,14 @@ module Querious
         row_id : Int64? = nil,
         table : String? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Update,
           table: table,
           row_id: row_id,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta, schema: batch.schema, batch: batch)
       end
@@ -216,12 +259,14 @@ module Querious
         row_id : Int64,
         table : String? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Expire,
           table: table,
           row_id: row_id,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta)
       end
@@ -230,11 +275,13 @@ module Querious
         batch : Columnar::RecordBatch,
         table : String? = nil,
         watermark_ns : Int64? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Replace,
           table: table,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta, schema: batch.schema, batch: batch)
       end
@@ -242,11 +289,13 @@ module Querious
       def self.heartbeat(
         watermark_ns : Int64,
         table : String? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Heartbeat,
           table: table,
           watermark_ns: watermark_ns,
+          seq_id: seq_id,
         )
         new(meta)
       end
@@ -255,12 +304,14 @@ module Querious
         code : String,
         message : String,
         table : String? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Warning,
           table: table,
           warning_code: code,
           warning_message: message,
+          seq_id: seq_id,
         )
         new(meta)
       end
@@ -268,11 +319,13 @@ module Querious
       def self.complete(
         stats : QueryStats = QueryStats.new,
         table : String? = nil,
+        seq_id : UInt64? = nil,
       ) : LiveFrame
         meta = FrameMetadata.new(
           kind: FrameKind::Complete,
           table: table,
           stats: stats,
+          seq_id: seq_id,
         )
         new(meta)
       end
@@ -402,6 +455,148 @@ module Querious
         else
           batches.each(&.release)
           raise Error.new("Expected at most 1 RecordBatch in LiveFrame FlightData, got #{batches.size}")
+        end
+      end
+    end
+
+    # Stateful schema-once streaming encoder for `LiveFrame` -> `Flight::FlightData`.
+    #
+    # Emits the Arrow IPC `Schema` FlatBuffer once per table (or whenever a
+    # table's schema changes), and encodes subsequent `Data`/`Append`/`Update`/
+    # `Replace` frames using ONLY the Arrow IPC `RecordBatch` encapsulated
+    # message — eliminating repeated schema serialization overhead on high-rate
+    # live streams while remaining compatible with both `WireFormat::Json` and
+    # `WireFormat::Bincode`.
+    class LiveStreamEncoder
+      @sent_schemas = {} of String? => Columnar::Schema
+
+      def initialize
+      end
+
+      def reset : Nil
+        @sent_schemas.clear
+      end
+
+      def schema_sent?(table : String? = nil) : Bool
+        @sent_schemas.has_key?(table)
+      end
+
+      def encode(
+        frame : LiveFrame,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        wire_format : WireFormat = WireFormat::Json,
+        primary_table : String? = nil,
+      ) : Flight::FlightData
+        raise Error.new("Cannot encode a released LiveFrame") if frame.released?
+
+        key = (wire_format.bincode? && primary_table && frame.table == primary_table) ? nil : frame.table
+
+        if frame.kind.schema?
+          if s = frame.schema
+            @sent_schemas[key] = s
+          end
+          return frame.to_flight_data(pool, wire_format, primary_table)
+        end
+
+        if b = frame.batch
+          target_schema = frame.schema || b.schema
+          if @sent_schemas[key]? == target_schema
+            # Schema already transmitted for this table: emit ONLY the RecordBatch IPC message!
+            meta_bytes = if wire_format.bincode?
+                           BincodeCodec.encode(frame.metadata, primary_table: primary_table)
+                         else
+                           frame.metadata.to_json_bytes
+                         end
+            io = IO::Memory.new
+            ArrowIpc::WireCodec.write_record_batch(io, b, pool)
+            return Flight::FlightData.new(
+              data_header: Bytes.empty,
+              app_metadata: meta_bytes,
+              data_body: io.to_slice,
+            )
+          else
+            @sent_schemas[key] = target_schema
+            return frame.to_flight_data(pool, wire_format, primary_table)
+          end
+        end
+
+        frame.to_flight_data(pool, wire_format, primary_table)
+      end
+    end
+
+    # Stateful schema-once streaming decoder pairing with `LiveStreamEncoder`
+    # (and also accepting self-contained full-stream `FlightData` frames).
+    class LiveStreamDecoder
+      @known_schemas = {} of String? => Columnar::Schema
+
+      def initialize
+      end
+
+      def reset : Nil
+        @known_schemas.clear
+      end
+
+      def known_schema(table : String? = nil) : Columnar::Schema?
+        @known_schemas[table]?
+      end
+
+      def decode(
+        fd : Flight::FlightData,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      ) : LiveFrame
+        if fd.app_metadata.empty?
+          raise Error.new("FlightData missing app_metadata for LiveFrame")
+        end
+
+        is_json = fd.app_metadata[0] == '{'.ord.to_u8
+        metadata = if is_json
+                     FrameMetadata.from_json_bytes(fd.app_metadata)
+                   else
+                     BincodeCodec.decode(fd.app_metadata)
+                   end
+
+        if fd.data_body.empty?
+          if !is_json && metadata.kind.schema? && (cols = metadata.columns)
+            synth = BincodeCodec.schema_from_columns(cols)
+            @known_schemas[metadata.table] = synth
+            return LiveFrame.new(metadata, schema: synth)
+          end
+          return LiveFrame.new(metadata)
+        end
+
+        io = IO::Memory.new(fd.data_body, writable: false)
+        first = ArrowIpc::WireCodec.read_encapsulated_message(io)
+        return LiveFrame.new(metadata) unless first
+
+        msg_table, body = first
+        header_type = msg_table.get_u8(1, 0_u8)
+
+        case header_type
+        when ArrowIpc::MESSAGE_HEADER_SCHEMA
+          schema_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table")
+          schema = ArrowIpc::MetadataCodec.parse_schema(schema_tbl)
+          @known_schemas[metadata.table] = schema
+
+          # Read optional following RecordBatch message
+          if second = ArrowIpc::WireCodec.read_encapsulated_message(io)
+            rb_msg, rb_body = second
+            rb_type = rb_msg.get_u8(1, 0_u8)
+            if rb_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+              rb_tbl = rb_msg.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
+              batch = ArrowIpc::WireCodec.decode_record_batch(rb_tbl, rb_body, schema, pool)
+              return LiveFrame.new(metadata, schema: schema, batch: batch)
+            end
+          end
+
+          LiveFrame.new(metadata, schema: schema, batch: nil)
+        when ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+          schema = @known_schemas[metadata.table]? ||
+                   raise Error.new("Received schema-omitted LiveFrame for table #{metadata.table.inspect} before Schema frame")
+          rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
+          batch = ArrowIpc::WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
+          LiveFrame.new(metadata, schema: schema, batch: batch)
+        else
+          raise Error.new("Unexpected Arrow IPC message header_type=#{header_type} in LiveFrame")
         end
       end
     end
