@@ -1455,4 +1455,262 @@ describe Querious::LiveFlight do
       end
     end
   end
+
+  describe "IncrementalLiveAggregator & Time-Range / Consistent-Hash Hot Pruning" do
+    it "seeds once from a pushed-down snapshot and incrementally folds HotOnly delta Append batches into debounced Replace frames in O(Delta) with zero leaks" do
+      with_checked_pool do |pool|
+        input_schema = Columnar::Schema.new([
+          Columnar::Field.new("service", Columnar::DataType.utf8_view, nullable: false),
+          Columnar::Field.new("latency_ms", Columnar::DataType.float64, nullable: true),
+        ])
+
+        specs = [
+          LiveAggSpec.count_all("cnt_all"),
+          LiveAggSpec.count("latency_ms", "cnt_lat"),
+          LiveAggSpec.sum("latency_ms", "sum_lat"),
+          LiveAggSpec.min("latency_ms", "min_lat"),
+          LiveAggSpec.max("latency_ms", "max_lat"),
+          LiveAggSpec.avg("latency_ms", "avg_lat"),
+        ]
+
+        agg = ChangelogLiveAggregator.new(
+          input_schema: input_schema,
+          group_columns: ["service"],
+          agg_specs: specs,
+          debounce_interval: 35.milliseconds,
+          pool: pool,
+        )
+
+        # Single pushed-down snapshot result:
+        #   api: 2 rows (latencies 10.0, 20.0) -> cnt_all=2, cnt_lat=2, sum=30.0, min=10.0, max=20.0, avg=15.0
+        #   db:  1 row  (latency 50.0)         -> cnt_all=1, cnt_lat=1, sum=50.0, min=50.0, max=50.0, avg=50.0
+        snapshot_invocations = Atomic(Int32).new(0)
+        snapshot_provider = -> do
+          snapshot_invocations.add(1)
+          b = Columnar::RecordBatch.new(agg.output_schema, [
+            Columnar::Utf8ViewArray.from_values(["api", "db"], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Float64Array.from_nullable([30.0, 50.0], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Float64Array.from_nullable([10.0, 50.0], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Float64Array.from_nullable([20.0, 50.0], pool: pool).as(Columnar::ColumnArray),
+            Columnar::Float64Array.from_nullable([15.0, 50.0], pool: pool).as(Columnar::ColumnArray),
+          ])
+          [b]
+        end
+
+        delta_sender, delta_stream = LiveStream.pipe(16)
+        out_stream = agg.run(
+          delta_stream: delta_stream,
+          snapshot_provider: snapshot_provider,
+          table: "latency_stats",
+          capacity: 16,
+        )
+
+        # Push a rapid burst of 5 HotOnly delta Append batches (should coalesce via debounce!)
+        spawn do
+          begin
+            # Delta 1: api=30.0, api=nil (cnt_all+2, cnt_lat+1, sum+30)
+            d1 = Columnar::RecordBatch.new(input_schema, [
+              Columnar::Utf8ViewArray.from_values(["api", "api"], pool: pool).as(Columnar::ColumnArray),
+              Columnar::Float64Array.from_nullable([30.0, nil], pool: pool).as(Columnar::ColumnArray),
+            ])
+            delta_sender.send(LiveFrame.append(d1, watermark_ns: 1_000_i64))
+
+            # Delta 2..4: rapid burst for api & db
+            [5.0, 45.0, 10.0].each_with_index do |lat, idx|
+              d = Columnar::RecordBatch.new(input_schema, [
+                Columnar::Utf8ViewArray.from_values([idx == 1 ? "db" : "api"], pool: pool).as(Columnar::ColumnArray),
+                Columnar::Float64Array.from_nullable([lat], pool: pool).as(Columnar::ColumnArray),
+              ])
+              delta_sender.send(LiveFrame.append(d, watermark_ns: (2_000 + idx * 100).to_i64))
+            end
+
+            # Delta 5: brand new group "edge" with latency 2.5
+            d5 = Columnar::RecordBatch.new(input_schema, [
+              Columnar::Utf8ViewArray.from_values(["edge"], pool: pool).as(Columnar::ColumnArray),
+              Columnar::Float64Array.from_nullable([2.5], pool: pool).as(Columnar::ColumnArray),
+            ])
+            delta_sender.send(LiveFrame.append(d5, watermark_ns: 3_000_i64))
+
+            sleep 50.milliseconds
+            delta_sender.send(LiveFrame.complete(QueryStats.new))
+          ensure
+            delta_sender.finish
+          end
+        end
+
+        frames = out_stream.collect_frames
+        begin
+          # Snapshot query MUST have run exactly ONCE!
+          snapshot_invocations.get.should eq(1)
+          agg.snapshot_runs.should eq(1_i64)
+          agg.delta_batches_folded.should eq(5_i64)
+          agg.deltas_folded.should eq(6_i64)
+
+          frames.first.kind.should eq(FrameKind::Schema)
+          replaces = frames.select(&.kind.replace?)
+          # 1 initial replace + debounced delta replace(s) (< 1 + 5 un-debounced!)
+          replaces.size.should be >= 2
+          replaces.size.should be <= 3
+
+          final_batch = replaces.last.batch.not_nil!
+          by_svc = {} of String => {Int64, Int64, Float64, Float64, Float64, Float64}
+          svcs = final_batch["service"].as(Columnar::Utf8ViewArray)
+          c_all = final_batch["cnt_all"].as(Columnar::Int64Array)
+          c_lat = final_batch["cnt_lat"].as(Columnar::Int64Array)
+          s_lat = final_batch["sum_lat"].as(Columnar::Float64Array)
+          mn_lat = final_batch["min_lat"].as(Columnar::Float64Array)
+          mx_lat = final_batch["max_lat"].as(Columnar::Float64Array)
+          av_lat = final_batch["avg_lat"].as(Columnar::Float64Array)
+
+          final_batch.row_count.times do |r|
+            by_svc[svcs[r].not_nil!] = {
+              c_all[r].not_nil!,
+              c_lat[r].not_nil!,
+              s_lat[r].not_nil!,
+              mn_lat[r].not_nil!,
+              mx_lat[r].not_nil!,
+              av_lat[r].not_nil!,
+            }
+          end
+
+          # api: snapshot(10, 20) + deltas(30, nil, 5, 10) -> cnt_all=6, cnt_lat=5, sum=75, min=5, max=30, avg=15
+          by_svc["api"].should eq({6_i64, 5_i64, 75.0, 5.0, 30.0, 15.0})
+          # db: snapshot(50) + delta(45) -> cnt_all=2, cnt_lat=2, sum=95, min=45, max=50, avg=47.5
+          by_svc["db"].should eq({2_i64, 2_i64, 95.0, 45.0, 50.0, 47.5})
+          # edge: delta(2.5) -> cnt_all=1, cnt_lat=1, sum=2.5, min=2.5, max=2.5, avg=2.5
+          by_svc["edge"].should eq({1_i64, 1_i64, 2.5, 2.5, 2.5, 2.5})
+        ensure
+          frames.each(&.release)
+        end
+      end
+    end
+
+    it "prunes ALL hot ingester fan-out legs for historical queries and routes only to consistent-hash target_peers" do
+      with_checked_pool do |pool|
+        schema = make_sample_schema
+        m_coord = Cluster::ClusterMembership.join(Cluster::ClusterConfig.new(
+          node_id: "coord-prune",
+          cluster_id: "prune-route-cluster",
+          gossip_listen_addr: "127.0.0.1:0",
+          query_addr: "127.0.0.1:21000",
+          gossip_interval: 20.milliseconds,
+          role: Cluster::NodeRole::QueryWorker,
+        ))
+        ingesters = (1..4).map do |i|
+          Cluster::ClusterMembership.join(Cluster::ClusterConfig.new(
+            node_id: "ing-#{i}",
+            cluster_id: "prune-route-cluster",
+            gossip_listen_addr: "127.0.0.1:0",
+            query_addr: "127.0.0.1:#{21000 + i}",
+            seeds: Cluster::SeedSource.static([m_coord.gossip_addr]),
+            gossip_interval: 20.milliseconds,
+            role: Cluster::NodeRole::Ingester,
+          ))
+        end
+
+        begin
+          80.times do
+            break if m_coord.ingester_peers.size == 4
+            sleep 10.milliseconds
+          end
+          m_coord.ingester_peers.size.should eq(4)
+
+          coordinator = ClusterQueryCoordinator.new(m_coord, leg_timeout: 5.seconds)
+          begin
+            now_ns = Time.utc.to_unix_ns.to_i64
+            hot_retention_ns = 1.hour.total_nanoseconds.to_i64
+
+            # 1. Historical query (query_max_time_ns strictly older than now - hot_retention_ns):
+            #    MUST skip local_hot AND ALL 4 remote hot ingesters (0 hot calls!), running ONLY local_cold!
+            cold_calls = Atomic(Int32).new(0)
+            local_hot_calls = Atomic(Int32).new(0)
+            remote_hot_calls = Atomic(Int32).new(0)
+
+            hist_stream = coordinator.scatter_gather(
+              live: false,
+              local_cold: -> do
+                cold_calls.add(1)
+                b = make_sample_batch(schema, pool, [999_i64], ["cold"], [1.0])
+                LiveStream.from_frames([
+                  LiveFrame.schema(schema),
+                  LiveFrame.data(b),
+                  LiveFrame.complete(QueryStats.new(rows_returned: 1_i64)),
+                ])
+              end,
+              local_hot: -> do
+                local_hot_calls.add(1)
+                LiveStream.from_frames([LiveFrame.complete(QueryStats.new)])
+              end,
+              remote_hot: ->(_peer : Cluster::PeerInfo) do
+                remote_hot_calls.add(1)
+                LiveStream.from_frames([LiveFrame.complete(QueryStats.new)])
+              end,
+              role: Cluster::NodeRole::Ingester,
+              query_max_time_ns: now_ns - 2.hours.total_nanoseconds.to_i64,
+              hot_retention_ns: hot_retention_ns,
+            )
+
+            hist_frames = hist_stream.collect_frames
+            begin
+              cold_calls.get.should eq(1)
+              local_hot_calls.get.should eq(0)
+              remote_hot_calls.get.should eq(0)
+              data_frames = hist_frames.select(&.kind.data?)
+              data_frames.size.should eq(1)
+              data_frames[0].batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(999_i64)
+            ensure
+              hist_frames.each(&.release)
+            end
+
+            # 2. Consistent-hash target_peers routing (RF=2 out of 4 ingesters):
+            #    Fans out ONLY to the 2 routed ingesters instead of all 4!
+            routed_peers = m_coord.route_ingesters("acme", "traces", "service=checkout", replicas: 2)
+            routed_peers.size.should eq(2)
+            routed_ids = routed_peers.map(&.node_id).sort!
+
+            contacted_mutex = Mutex.new
+            contacted_peers = [] of String
+            local_hot_calls.set(0)
+
+            routed_stream = coordinator.scatter_gather(
+              live: false,
+              local_cold: nil,
+              local_hot: -> do
+                local_hot_calls.add(1)
+                LiveStream.from_frames([LiveFrame.complete(QueryStats.new)])
+              end,
+              remote_hot: ->(peer : Cluster::PeerInfo) do
+                contacted_mutex.synchronize { contacted_peers << peer.node_id }
+                b = make_sample_batch(schema, pool, [1_i64], [peer.node_id], [2.0])
+                LiveStream.from_frames([
+                  LiveFrame.schema(schema),
+                  LiveFrame.data(b),
+                  LiveFrame.complete(QueryStats.new(rows_returned: 1_i64)),
+                ])
+              end,
+              query_max_time_ns: now_ns,
+              hot_retention_ns: hot_retention_ns,
+              target_peers: routed_peers,
+            )
+
+            routed_frames = routed_stream.collect_frames
+            begin
+              local_hot_calls.get.should eq(0) # coord-prune is a QueryWorker, not in target_peers
+              contacted_peers.sort!.should eq(routed_ids)
+              contacted_peers.size.should eq(2) # NOT 4!
+            ensure
+              routed_frames.each(&.release)
+            end
+          ensure
+            coordinator.close
+          end
+        ensure
+          ingesters.each(&.shutdown)
+          m_coord.shutdown
+        end
+      end
+    end
+  end
 end

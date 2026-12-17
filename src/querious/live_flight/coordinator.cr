@@ -129,9 +129,26 @@ module Querious
         end
       end
 
+      # Returns `true` when `query_max_time_ns` is strictly older than the hot
+      # retention horizon (`now_ns - hot_retention_ns`), allowing the coordinator
+      # to skip ALL hot ingester fan-out legs for historical queries.
+      def hot_legs_pruned?(
+        query_max_time_ns : Int64?,
+        hot_retention_ns : Int64?,
+        now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      ) : Bool
+        return false unless query_max_time_ns && hot_retention_ns
+        query_max_time_ns < (now_ns - hot_retention_ns)
+      end
+
       # Runs a pooled Flight scatter-gather across `membership` peers (optionally
       # filtered by `role`, e.g. `Cluster::NodeRole::Ingester`) propagating
       # `tenant_id`, `auth_token`, and custom headers.
+      #
+      # - When `query_max_time_ns` < `Time.utc.to_unix_ns - hot_retention_ns`,
+      #   skips ALL hot ingester fan-out legs (zero network calls for historical queries).
+      # - When `target_peers` is provided (e.g. from `membership.route_ingesters`),
+      #   fans out ONLY to those `RF` target peers instead of the full cluster.
       def scatter_gather_flight(
         ticket : Flight::Ticket,
         live : Bool = false,
@@ -143,6 +160,9 @@ module Querious
         headers : Hash(String, String)? = nil,
         role : Cluster::NodeRole? = nil,
         capacity : Int32 = 16,
+        query_max_time_ns : Int64? = nil,
+        hot_retention_ns : Int64? = nil,
+        target_peers : Array(Cluster::PeerInfo)? = nil,
       ) : LiveStream
         remote_fn = ->(peer : Cluster::PeerInfo) : LiveStream {
           remote_flight_leg(
@@ -167,15 +187,25 @@ module Querious
             auth_token: auth_token,
             headers: headers,
             role: role,
+            query_max_time_ns: query_max_time_ns,
+            hot_retention_ns: hot_retention_ns,
+            target_peers: target_peers,
           )
         else
           legs = [] of LiveStream
+          leg_headers = build_leg_headers(tenant_id: tenant_id, auth_token: auth_token, headers: headers)
           if cold = local_cold
-            legs << wrap_local_leg("local_cold", live, cold, capacity)
+            legs << wrap_local_leg("local_cold", live, cold, capacity, leg_headers)
           end
-          peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
-          peers.each do |peer|
-            legs << wrap_remote_leg(peer, live, remote_fn, capacity)
+          unless hot_legs_pruned?(query_max_time_ns, hot_retention_ns)
+            peers = if tp = target_peers
+                      tp
+                    else
+                      role ? @membership.live_peers_with_role(role) : @membership.live_peers
+                    end
+            peers.each do |peer|
+              legs << wrap_remote_leg(peer, live, remote_fn, capacity, leg_headers)
+            end
           end
           StreamMultiplexer.merge_legs(legs, live: live, capacity: capacity)
         end
@@ -191,6 +221,9 @@ module Querious
         auth_token : String? = nil,
         headers : Hash(String, String)? = nil,
         role : Cluster::NodeRole? = nil,
+        query_max_time_ns : Int64? = nil,
+        hot_retention_ns : Int64? = nil,
+        target_peers : Array(Cluster::PeerInfo)? = nil,
       ) : LiveStream
         legs = [] of LiveStream
         leg_headers = build_leg_headers(tenant_id: tenant_id, auth_token: auth_token, headers: headers)
@@ -199,11 +232,23 @@ module Querious
           legs << wrap_local_leg("local_cold", live, cold, capacity, leg_headers)
         end
 
-        legs << wrap_local_leg("local_hot", live, local_hot, capacity, leg_headers)
+        unless hot_legs_pruned?(query_max_time_ns, hot_retention_ns)
+          if tp = target_peers
+            if tp.any? { |p| p.node_id == @membership.node_id }
+              legs << wrap_local_leg("local_hot", live, local_hot, capacity, leg_headers)
+            end
+            tp.each do |peer|
+              next if peer.node_id == @membership.node_id
+              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
+            end
+          else
+            legs << wrap_local_leg("local_hot", live, local_hot, capacity, leg_headers)
 
-        peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
-        peers.each do |peer|
-          legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
+            peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
+            peers.each do |peer|
+              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
+            end
+          end
         end
 
         StreamMultiplexer.merge_legs(legs, live: live, capacity: capacity)
