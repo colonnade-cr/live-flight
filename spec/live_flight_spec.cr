@@ -394,11 +394,11 @@ describe Querious::LiveFlight do
       decoded_cols.size.should eq(cols.size)
       decoded_cols[0].should eq(ColumnDef.new("c_str", "Utf8View", "field"))
       decoded_cols[1].should eq(ColumnDef.new("c_i64", "Int64", "group_key"))
-      decoded_cols[2].should eq(ColumnDef.new("c_i32", "Int64", "field"))
+      decoded_cols[2].should eq(ColumnDef.new("c_i32", "Int32", "field"))
       decoded_cols[3].should eq(ColumnDef.new("c_u64", "UInt64", "aggregation"))
-      decoded_cols[4].should eq(ColumnDef.new("c_u32", "UInt64", "field"))
+      decoded_cols[4].should eq(ColumnDef.new("c_u32", "UInt32", "field"))
       decoded_cols[5].should eq(ColumnDef.new("c_f64", "Float64", "computed"))
-      decoded_cols[6].should eq(ColumnDef.new("c_f32", "Float64", "field"))
+      decoded_cols[6].should eq(ColumnDef.new("c_f32", "Float32", "field"))
       decoded_cols[7].should eq(ColumnDef.new("c_bool", "Boolean", "field"))
       decoded_cols[8].should eq(ColumnDef.new("c_ts", "Timestamp(Nanosecond)", "navigation"))
       decoded_cols[9].should eq(ColumnDef.new("c_dur", "Duration(Nanosecond)", "trace_group"))
@@ -410,6 +410,17 @@ describe Querious::LiveFlight do
 
       # Re-encoding decoded columns produces byte-for-byte identical output
       BincodeCodec.encode(decoded).should eq(encoded)
+
+      # Strict v1_only encoding suppresses the QLV2 trailer and keeps v1 widening
+      v1_bytes = BincodeCodec.encode(
+        FrameMetadata.new(kind: FrameKind::Schema, shape: ResponseShape::TraceTimeline, columns: cols, watermark_ns: 77_i64),
+        v1_only: true,
+      )
+      v1_dec = BincodeCodec.decode(v1_bytes)
+      v1_cols = v1_dec.columns.not_nil!
+      v1_cols[2].data_type.should eq("Int64")
+      v1_cols[4].data_type.should eq("UInt64")
+      v1_cols[6].data_type.should eq("Float64")
 
       # WarningCode mappings
       BincodeCodec.warning_code_to_u32("result_truncated").should eq(0_u32)
@@ -1406,7 +1417,7 @@ describe Querious::LiveFlight do
           sf_fd = encoder.encode(sf, pool, wire_format: fmt)
           sf_dec = decoder.decode(Flight::FlightData.from_proto(sf_fd.to_proto), pool)
           sf_dec.kind.should eq(FrameKind::Schema)
-          sf_dec.seq_id.should eq(1_u64) if fmt.json?
+          sf_dec.seq_id.should eq(1_u64)
           sf_dec.release
           sf.release
 
@@ -1422,7 +1433,7 @@ describe Querious::LiveFlight do
           dec1 = decoder.decode(Flight::FlightData.from_proto(delta_fd.to_proto), pool)
           begin
             dec1.kind.should eq(FrameKind::Append)
-            dec1.seq_id.should eq(2_u64) if fmt.json?
+            dec1.seq_id.should eq(2_u64)
             rb = dec1.batch.not_nil!
             rb.row_count.should eq(2)
             rb[0].as(Columnar::Int64Array).to_a.should eq([10_i64, 20_i64])
@@ -1709,6 +1720,499 @@ describe Querious::LiveFlight do
         ensure
           ingesters.each(&.shutdown)
           m_coord.shutdown
+        end
+      end
+    end
+  end
+
+  describe "Hardening & Streaming Parity" do
+    it "ResumableLiveHub#publish never blocks on a slow subscriber and flags Warning('slow_consumer') with zero leaks" do
+      with_checked_pool do |pool|
+        schema = make_sample_schema
+        hub = ResumableLiveHub.new(replay_capacity: 64)
+
+        slow_sub = hub.subscribe(capacity: 2)
+        fast_sub = hub.subscribe(capacity: 16)
+
+        fast_received = [] of UInt64
+        fast_done = Channel(Nil).new(1)
+        spawn do
+          begin
+            10.times do
+              if f = fast_sub.next_frame
+                fast_received << f.seq_id.not_nil!
+                f.release
+              end
+            end
+          ensure
+            fast_done.send(nil)
+          end
+        end
+
+        begin
+          start = Time.instant
+          10.times do |i|
+            b = make_sample_batch(schema, pool, [i.to_i64], ["svc"], [i.to_f64])
+            hub.publish(LiveFrame.append(b, start_row_id: i.to_i64))
+          end
+          elapsed = Time.instant - start
+          # Publishing MUST complete immediately without blocking on slow_sub's full capacity=2 channel
+          elapsed.should be < 200.milliseconds
+
+          fast_done.receive
+          fast_received.should eq((1_u64..10_u64).to_a)
+          hub.dropped_frames.should be >= 8_u64
+
+          # When slow_sub resumes reading, it MUST receive Warning("slow_consumer")
+          first = slow_sub.next_frame.not_nil!
+          begin
+            first.kind.should eq(FrameKind::Warning)
+            first.metadata.warning_code.should eq("slow_consumer")
+          ensure
+            first.release
+          end
+        ensure
+          slow_sub.close
+          fast_sub.close
+          hub.close
+        end
+      end
+    end
+
+    it "StreamMultiplexer.merge_legs aligns global watermark to min(active_leg_watermarks) and preserves rows_scanned / bytes_read" do
+      with_checked_pool do |pool|
+        # 1. Watermark alignment across 2 live legs
+        s1, leg1 = LiveStream.pipe(8)
+        s2, leg2 = LiveStream.pipe(8)
+        merged = StreamMultiplexer.merge_legs([leg1, leg2], live: true, capacity: 16)
+
+        begin
+          # Leg 2 reports 5000 while leg 1 has not reported yet -> global watermark must NOT emit 5000
+          s2.send(LiveFrame.heartbeat(5_000_i64))
+          merged.next_frame_with_timeout(25.milliseconds).should eq(:timeout)
+
+          # Leg 1 reports 1000 -> global watermark emits min(1000, 5000) = 1000
+          s1.send(LiveFrame.heartbeat(1_000_i64))
+          f1 = merged.next_frame_with_timeout(500.milliseconds).as(LiveFrame)
+          begin
+            f1.kind.should eq(FrameKind::Heartbeat)
+            f1.metadata.watermark_ns.should eq(1_000_i64)
+          ensure
+            f1.release
+          end
+
+          # Leg 2 jumps to 8000 while leg 1 is still at 1000 -> aligned watermark stays at 1000
+          s2.send(LiveFrame.heartbeat(8_000_i64))
+          f2 = merged.next_frame_with_timeout(500.milliseconds).as(LiveFrame)
+          begin
+            f2.kind.should eq(FrameKind::Heartbeat)
+            f2.metadata.watermark_ns.should eq(1_000_i64)
+          ensure
+            f2.release
+          end
+
+          # Leg 1 advances to 3000 -> aligned watermark advances to 3000
+          s1.send(LiveFrame.heartbeat(3_000_i64))
+          f3 = merged.next_frame_with_timeout(500.milliseconds).as(LiveFrame)
+          begin
+            f3.kind.should eq(FrameKind::Heartbeat)
+            f3.metadata.watermark_ns.should eq(3_000_i64)
+          ensure
+            f3.release
+          end
+
+          # Leg 1 closes -> only leg 2 remains active at 8000 -> global watermark advances to 8000
+          s1.finish
+          f4 = merged.next_frame_with_timeout(500.milliseconds).as(LiveFrame)
+          begin
+            f4.kind.should eq(FrameKind::Heartbeat)
+            f4.metadata.watermark_ns.should eq(8_000_i64)
+          ensure
+            f4.release
+          end
+        ensure
+          s1.finish
+          s2.finish
+          merged.close
+        end
+
+        # 2. QueryStats rows_scanned & bytes_read preservation in bounded merge
+        b_leg1 = LiveStream.from_frames([
+          LiveFrame.complete(QueryStats.new(rows_returned: 10_i64, execution_time_us: 100_i64, warning_count: 1_i64, rows_scanned: 500_i64, bytes_read: 4096_i64)),
+        ])
+        b_leg2 = LiveStream.from_frames([
+          LiveFrame.complete(QueryStats.new(rows_returned: 20_i64, execution_time_us: 250_i64, warning_count: 2_i64, rows_scanned: 1500_i64, bytes_read: 8192_i64)),
+        ])
+        bm = StreamMultiplexer.merge_legs([b_leg1, b_leg2], live: false)
+        frames = bm.collect_frames
+        begin
+          frames.size.should eq(1)
+          st = frames[0].metadata.stats.not_nil!
+          st.rows_returned.should eq(30_i64)
+          st.execution_time_us.should eq(250_i64)
+          st.warning_count.should eq(3_i64)
+          st.rows_scanned.should eq(2000_i64)
+          st.bytes_read.should eq(12288_i64)
+        ensure
+          frames.each(&.release)
+        end
+      end
+    end
+
+    it "LiveReplayBuffer handles UInt64::MAX without overflow and resends cached Schema on replay_gap" do
+      with_checked_pool do |pool|
+        schema = make_sample_schema
+        buf = LiveReplayBuffer.new(capacity: 3)
+
+        begin
+          # seq 1 = Schema (will be evicted once 4 more frames are appended!)
+          sf = LiveFrame.schema(schema, shape: ResponseShape::Table, table: "events")
+          buf.append(sf).should eq(1_u64)
+          sf.release
+
+          # seq 2..5 = Append frames -> ring retains [3, 4, 5], evicting seq 1 (Schema) and seq 2
+          (2..5).each do |i|
+            b = make_sample_batch(schema, pool, [i.to_i64], ["svc"], [i.to_f64])
+            af = LiveFrame.append(b, table: "events")
+            buf.append(af).should eq(i.to_u64)
+            af.release
+          end
+
+          # UInt64::MAX must NOT overflow!
+          empty_frames, max_gap = buf.replay_from(UInt64::MAX)
+          empty_frames.should be_empty
+          max_gap.should be_false
+
+          # Resuming from seq 1 triggers replay_gap AND must resend cached latest Schema before post-gap frames!
+          rs = buf.replay_stream(resume_from_seq: 1_u64)
+          frames = rs.collect_frames
+          begin
+            frames.size.should eq(5) # Warning(replay_gap) + Schema + 3 Append frames (seq 3, 4, 5)
+            frames[0].kind.should eq(FrameKind::Warning)
+            frames[0].metadata.warning_code.should eq("replay_gap")
+            frames[1].kind.should eq(FrameKind::Schema)
+            frames[1].table.should eq("events")
+            frames[1].schema.not_nil!.column_names.should eq(["id", "service", "latency_ms"])
+            frames[2..4].map(&.seq_id).should eq([3_u64, 4_u64, 5_u64])
+          ensure
+            frames.each(&.release)
+          end
+        ensure
+          buf.close
+        end
+      end
+    end
+
+    it "BincodeCodec preserves seq_id, exact int/float widths, and Timestamp/Duration units & timezones" do
+      cols = [
+        ColumnDef.new("c_i8", "Int8", "field"),
+        ColumnDef.new("c_i16", "Int16", "field"),
+        ColumnDef.new("c_i32", "Int32", "field"),
+        ColumnDef.new("c_u8", "UInt8", "field"),
+        ColumnDef.new("c_u16", "UInt16", "field"),
+        ColumnDef.new("c_u32", "UInt32", "field"),
+        ColumnDef.new("c_f32", "Float32", "field"),
+        ColumnDef.new("c_d32", "Date32", "field"),
+        ColumnDef.new("c_bin", "BinaryView", "field"),
+        ColumnDef.new("c_ts_ms", "Timestamp(Millisecond, \"UTC\")", "navigation"),
+        ColumnDef.new("c_dur_us", "Duration(Microsecond)", "trace_group"),
+      ]
+      meta = FrameMetadata.new(
+        kind: FrameKind::Schema,
+        shape: ResponseShape::TimeSeries,
+        columns: cols,
+        watermark_ns: 999_i64,
+        seq_id: 42_u64,
+      )
+      encoded = BincodeCodec.encode(meta)
+      decoded = BincodeCodec.decode(encoded)
+      decoded.seq_id.should eq(42_u64)
+      decoded.watermark_ns.should eq(999_i64)
+      decoded.columns.not_nil!.should eq(cols)
+
+      # seq_id preserved on non-Schema frames too (Append, Heartbeat, Warning, Complete)
+      [
+        FrameMetadata.new(kind: FrameKind::Append, start_row_id: 5_i64, seq_id: 101_u64),
+        FrameMetadata.new(kind: FrameKind::Heartbeat, watermark_ns: 777_i64, seq_id: 102_u64),
+        FrameMetadata.new(kind: FrameKind::Warning, warning_code: "slow_consumer", warning_message: "lagged", seq_id: 103_u64),
+        FrameMetadata.new(kind: FrameKind::Warning, warning_code: "replay_gap", warning_message: "evicted", seq_id: 104_u64),
+        FrameMetadata.new(kind: FrameKind::Complete, stats: QueryStats.new(rows_returned: 3_i64), seq_id: 105_u64),
+      ].each do |m|
+        dec = BincodeCodec.decode(BincodeCodec.encode(m))
+        dec.kind.should eq(m.kind)
+        dec.seq_id.should eq(m.seq_id)
+        dec.warning_code.should eq(m.warning_code) if m.warning_code
+      end
+    end
+
+    it "IncrementalLiveAggregator handles Int8/16/UInt8/16/UInt64, NaN keys, Expire/Update retractions, max_groups, and strict AVG count seeding" do
+      with_checked_pool do |pool|
+        # 1. Int8/Int16/UInt8/UInt16/UInt64 keys & large UInt64 values (> Int64::MAX)
+        wide_schema = Columnar::Schema.new([
+          Columnar::Field.new("k_i8", Columnar::DataType.int8, nullable: false),
+          Columnar::Field.new("k_i16", Columnar::DataType.int16, nullable: false),
+          Columnar::Field.new("k_u8", Columnar::DataType.uint8, nullable: false),
+          Columnar::Field.new("k_u16", Columnar::DataType.uint16, nullable: false),
+          Columnar::Field.new("v_u64", Columnar::DataType.uint64, nullable: false),
+        ])
+        big1 = 10_000_000_000_000_000_000_u64 # > Int64::MAX
+        big2 = 5_000_000_000_000_000_000_u64  # sum = 15e18 (> Int64::MAX, < UInt64::MAX)
+        wide_agg = IncrementalLiveAggregator.new(
+          input_schema: wide_schema,
+          group_columns: ["k_i8", "k_i16", "k_u8", "k_u16"],
+          agg_specs: [
+            LiveAggSpec.sum("v_u64", "sum_u64"),
+            LiveAggSpec.min("v_u64", "min_u64"),
+            LiveAggSpec.max("v_u64", "max_u64"),
+          ],
+          pool: pool,
+        )
+        wb = Columnar::RecordBatch.new(wide_schema, [
+          Columnar::Int8Array.from_values([-5_i8, -5_i8], pool: pool).as(Columnar::ColumnArray),
+          Columnar::Int16Array.from_values([300_i16, 300_i16], pool: pool).as(Columnar::ColumnArray),
+          Columnar::UInt8Array.from_values([200_u8, 200_u8], pool: pool).as(Columnar::ColumnArray),
+          Columnar::UInt16Array.from_values([60000_u16, 60000_u16], pool: pool).as(Columnar::ColumnArray),
+          Columnar::UInt64Array.from_values([big1, big2], pool: pool).as(Columnar::ColumnArray),
+        ])
+        begin
+          wide_agg.fold_batch(wb)
+        ensure
+          wb.release
+        end
+        ws = wide_agg.snapshot_batch(pool)
+        begin
+          ws.row_count.should eq(1)
+          ws[0].as(Columnar::Int8Array)[0].should eq(-5_i8)
+          ws[1].as(Columnar::Int16Array)[0].should eq(300_i16)
+          ws[2].as(Columnar::UInt8Array)[0].should eq(200_u8)
+          ws[3].as(Columnar::UInt16Array)[0].should eq(60000_u16)
+          ws[4].as(Columnar::UInt64Array)[0].should eq(big1 + big2)
+          ws[5].as(Columnar::UInt64Array)[0].should eq(big2)
+          ws[6].as(Columnar::UInt64Array)[0].should eq(big1)
+        ensure
+          ws.release
+        end
+
+        # 2. NaN and -0.0/+0.0 group key canonicalization
+        nan_schema = Columnar::Schema.new([
+          Columnar::Field.new("k_f64", Columnar::DataType.float64, nullable: false),
+          Columnar::Field.new("v", Columnar::DataType.int64, nullable: false),
+        ])
+        nan_agg = IncrementalLiveAggregator.new(
+          input_schema: nan_schema,
+          group_columns: ["k_f64"],
+          agg_specs: [LiveAggSpec.count_all("cnt"), LiveAggSpec.sum("v", "sum_v")],
+          pool: pool,
+        )
+        nb = Columnar::RecordBatch.new(nan_schema, [
+          Columnar::Float64Array.from_values([Float64::NAN, Float64::NAN, -0.0, 0.0], pool: pool).as(Columnar::ColumnArray),
+          Columnar::Int64Array.from_values([10_i64, 20_i64, 3_i64, 7_i64], pool: pool).as(Columnar::ColumnArray),
+        ])
+        begin
+          nan_agg.fold_batch(nb)
+        ensure
+          nb.release
+        end
+        nan_agg.group_count.should eq(2) # {NaN} and {0.0}
+        ns = nan_agg.snapshot_batch(pool)
+        begin
+          ns.row_count.should eq(2)
+          nan_idx = ns[0].as(Columnar::Float64Array)[0].not_nil!.nan? ? 0 : 1
+          zero_idx = 1 - nan_idx
+          ns[1].as(Columnar::Int64Array)[nan_idx].should eq(2_i64)
+          ns[2].as(Columnar::Int64Array)[nan_idx].should eq(30_i64)
+          ns[1].as(Columnar::Int64Array)[zero_idx].should eq(2_i64)
+          ns[2].as(Columnar::Int64Array)[zero_idx].should eq(10_i64)
+        ensure
+          ns.release
+        end
+
+        # 3. Expire & Update retractions (including cross-group update, exact MIN/MAX recompute, and empty group removal)
+        ret_schema = Columnar::Schema.new([
+          Columnar::Field.new("svc", Columnar::DataType.utf8_view, nullable: false),
+          Columnar::Field.new("lat", Columnar::DataType.float64, nullable: true),
+        ])
+        ret_agg = IncrementalLiveAggregator.new(
+          input_schema: ret_schema,
+          group_columns: ["svc"],
+          agg_specs: [
+            LiveAggSpec.count_all("cnt"),
+            LiveAggSpec.sum("lat", "sum_lat"),
+            LiveAggSpec.min("lat", "min_lat"),
+            LiveAggSpec.max("lat", "max_lat"),
+            LiveAggSpec.avg("lat", "avg_lat"),
+          ],
+          debounce_interval: 10.milliseconds,
+          pool: pool,
+        )
+        dsender, dstream = LiveStream.pipe(16)
+        out = ret_agg.run(delta_stream: dstream, capacity: 16)
+        spawn do
+          begin
+            # Append row_id 1: (api, 10.0), row_id 2: (api, 50.0), row_id 3: (db, 100.0)
+            b1 = Columnar::RecordBatch.new(ret_schema, [
+              Columnar::Utf8ViewArray.from_values(["api", "api", "db"], pool: pool).as(Columnar::ColumnArray),
+              Columnar::Float64Array.from_nullable([10.0, 50.0, 100.0], pool: pool).as(Columnar::ColumnArray),
+            ])
+            dsender.send(LiveFrame.append(b1, start_row_id: 1_i64))
+
+            # Update row_id 2: (api, 50.0) -> (api, 20.0) => api now has [10.0, 20.0] (max drops 50 -> 20!)
+            bu = Columnar::RecordBatch.new(ret_schema, [
+              Columnar::Utf8ViewArray.from_values(["api"], pool: pool).as(Columnar::ColumnArray),
+              Columnar::Float64Array.from_nullable([20.0], pool: pool).as(Columnar::ColumnArray),
+            ])
+            dsender.send(LiveFrame.update(bu, row_id: 2_i64))
+
+            # Expire row_id 1: (api, 10.0) => api now has [20.0] (min rises 10 -> 20!)
+            dsender.send(LiveFrame.expire(row_id: 1_i64))
+
+            # Expire row_id 3: (db, 100.0) => db group becomes empty and is removed!
+            dsender.send(LiveFrame.expire(row_id: 3_i64))
+
+            dsender.send(LiveFrame.complete(QueryStats.new))
+          ensure
+            dsender.finish
+          end
+        end
+        rframes = out.collect_frames
+        begin
+          last_rep = rframes.select(&.kind.replace?).last.batch.not_nil!
+          last_rep.row_count.should eq(1)
+          last_rep[0].as(Columnar::Utf8ViewArray)[0].should eq("api")
+          last_rep[1].as(Columnar::Int64Array)[0].should eq(1_i64)
+          last_rep[2].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[3].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[4].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[5].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+        ensure
+          rframes.each(&.release)
+        end
+
+        # 4. max_groups eviction cap
+        cap_agg = IncrementalLiveAggregator.new(
+          input_schema: ret_schema,
+          group_columns: ["svc"],
+          agg_specs: [LiveAggSpec.count_all("cnt")],
+          pool: pool,
+          max_groups: 2,
+        )
+        cb = Columnar::RecordBatch.new(ret_schema, [
+          Columnar::Utf8ViewArray.from_values(["g1", "g2", "g3", "g4"], pool: pool).as(Columnar::ColumnArray),
+          Columnar::Float64Array.from_nullable([1.0, 2.0, 3.0, 4.0], pool: pool).as(Columnar::ColumnArray),
+        ])
+        begin
+          cap_agg.fold_batch(cb)
+        ensure
+          cb.release
+        end
+        cap_agg.group_count.should eq(2)
+        cap_agg.groups_evicted.should eq(2_i64)
+
+        # 5. AVG seeding via seed_from_snapshot MUST raise ArgumentError when no count column is available
+        avg_only_agg = IncrementalLiveAggregator.new(
+          input_schema: ret_schema,
+          group_columns: ["svc"],
+          agg_specs: [LiveAggSpec.avg("lat", "avg_lat")],
+          pool: pool,
+        )
+        bad_snap = Columnar::RecordBatch.new(avg_only_agg.output_schema, [
+          Columnar::Utf8ViewArray.from_values(["api"], pool: pool).as(Columnar::ColumnArray),
+          Columnar::Float64Array.from_nullable([15.0], pool: pool).as(Columnar::ColumnArray),
+        ])
+        begin
+          expect_raises(ArgumentError, /requires a count column/) do
+            avg_only_agg.seed_from_snapshot([bad_snap])
+          end
+        ensure
+          bad_snap.release
+        end
+      end
+    end
+
+    it "ClusterQueryCoordinator enforces live_idle_timeout on silently dead remote live peers" do
+      with_checked_pool do |pool|
+        schema = make_sample_schema
+        m_a = Cluster::ClusterMembership.join(
+          Cluster::ClusterConfig.new(
+            node_id: "live-idle-coord",
+            cluster_id: "live-idle-test",
+            gossip_listen_addr: "127.0.0.1:0",
+            query_addr: "127.0.0.1:19401",
+            gossip_interval: 40.milliseconds,
+            dead_node_timeout: 5.seconds,
+          )
+        )
+        m_dead = Cluster::ClusterMembership.join(
+          Cluster::ClusterConfig.new(
+            node_id: "live-dead-peer",
+            cluster_id: "live-idle-test",
+            gossip_listen_addr: "127.0.0.1:0",
+            query_addr: "127.0.0.1:19402",
+            seeds: Cluster::SeedSource.static([m_a.gossip_addr]),
+            gossip_interval: 40.milliseconds,
+            dead_node_timeout: 5.seconds,
+          )
+        )
+
+        begin
+          wait_until(3.seconds) { m_a.live_peers.any? { |p| p.node_id == "live-dead-peer" } }.should be_true
+
+          coordinator = ClusterQueryCoordinator.new(
+            m_a,
+            leg_timeout: 2.seconds,
+            live_idle_timeout: 60.milliseconds,
+          )
+          dead_sender, dead_stream = LiveStream.pipe(8)
+          local_sender, local_stream = LiveStream.pipe(8)
+
+          begin
+            merged = coordinator.scatter_gather(
+              live: true,
+              local_cold: nil,
+              local_hot: -> { local_stream },
+              remote_hot: ->(_peer : Cluster::PeerInfo) {
+                # Emits initial Schema then hangs silently forever (no heartbeats, no close)
+                dead_sender.send(LiveFrame.schema(schema))
+                dead_stream
+              },
+            )
+
+            begin
+              # Local leg emits a heartbeat so merged stays healthy
+              local_sender.send(LiveFrame.schema(schema))
+
+              got_idle_warning = false
+              deadline = Time.instant + 1.second
+              while Time.instant < deadline
+                res = merged.next_frame_with_timeout(200.milliseconds)
+                case res
+                when LiveFrame
+                  begin
+                    if res.kind.warning? && res.metadata.warning_code == "peer_unavailable" &&
+                       (res.metadata.warning_message || "").includes?("idle timeout")
+                      got_idle_warning = true
+                      break
+                    end
+                  ensure
+                    res.release
+                  end
+                when nil
+                  break
+                end
+              end
+
+              got_idle_warning.should be_true
+            ensure
+              merged.close
+            end
+          ensure
+            dead_sender.finish
+            local_sender.finish
+            coordinator.close
+          end
+        ensure
+          m_dead.shutdown
+          m_a.shutdown
         end
       end
     end

@@ -364,6 +364,7 @@ module Querious
                               shape: @metadata.shape,
                               columns: ColumnDef.from_schema(s, role: "field"),
                               watermark_ns: @metadata.watermark_ns,
+                              seq_id: @metadata.seq_id,
                             )
                           else
                             @metadata

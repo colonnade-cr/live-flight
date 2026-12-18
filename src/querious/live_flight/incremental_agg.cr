@@ -76,7 +76,13 @@ module Querious
         when LiveAggFunc::Sum
           col_name = @input_column || raise ArgumentError.new("SUM requires input_column")
           dt = input_schema.field(col_name).data_type
-          dt.float? ? Columnar::DataType.float64 : Columnar::DataType.int64
+          if dt.float?
+            Columnar::DataType.float64
+          elsif dt.kind.uint8? || dt.kind.uint16? || dt.kind.uint32? || dt.kind.uint64?
+            Columnar::DataType.uint64
+          else
+            Columnar::DataType.int64
+          end
         when LiveAggFunc::Min, LiveAggFunc::Max
           col_name = @input_column || raise ArgumentError.new("#{@func} requires input_column")
           input_schema.field(col_name).data_type
@@ -106,31 +112,97 @@ module Querious
     # 1. Initializes per-group running aggregate state (`COUNT`, `SUM`, `MIN`,
     #    `MAX`, `AVG`) ONCE from a single pushed-down snapshot query (via
     #    `#seed_from_snapshot`, `#seed_from_partial_snapshot`, or initial raw batches).
-    # 2. Incrementally folds each incoming `HotOnly` delta `Append` batch in
-    #    $O(\Delta)$ directly into the per-group state table.
+    # 2. Incrementally folds each incoming `HotOnly` delta `Append`, `Update`,
+    #    and `Expire` frame in $O(\Delta)$ directly into the per-group state table.
     # 3. Materializes and emits debounced `FrameKind::Replace` frames in
     #    $O(\text{groups})$ on the configured `debounce_interval`.
     #
     # Thread-safe and off-GC leak-free.
     class IncrementalLiveAggregator
-      alias KeyScalar = Int64 | Int32 | UInt64 | UInt32 | Float64 | Float32 | String | Bool | Nil
+      # Canonicalized Float64 key wrapper so all `NaN` values coalesce into a
+      # single group and `-0.0` equals `+0.0`.
+      struct CanonicalFloat64
+        getter value : Float64
+
+        def initialize(v : Float64)
+          @value = v.nan? ? Float64::NAN : (v == 0.0 ? 0.0 : v)
+        end
+
+        @[AlwaysInline]
+        def bits : UInt64
+          @value.nan? ? 0x7ff8_0000_0000_0000_u64 : @value.unsafe_as(UInt64)
+        end
+
+        def ==(other : self) : Bool
+          bits == other.bits
+        end
+
+        def hash(hasher)
+          bits.hash(hasher)
+        end
+      end
+
+      # Canonicalized Float32 key wrapper so all `NaN` values coalesce into a
+      # single group and `-0.0f` equals `+0.0f`.
+      struct CanonicalFloat32
+        getter value : Float32
+
+        def initialize(v : Float32)
+          @value = v.nan? ? Float32::NAN : (v == 0.0_f32 ? 0.0_f32 : v)
+        end
+
+        @[AlwaysInline]
+        def bits : UInt32
+          @value.nan? ? 0x7fc0_0000_u32 : @value.unsafe_as(UInt32)
+        end
+
+        def ==(other : self) : Bool
+          bits == other.bits
+        end
+
+        def hash(hasher)
+          bits.hash(hasher)
+        end
+      end
+
+      alias KeyScalar = Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | CanonicalFloat64 | CanonicalFloat32 | String | Bool | Nil
+
+      private alias AggVal = Int64 | UInt64 | Float64 | String | Nil
+
+      private struct TrackedRow
+        getter key : Array(KeyScalar)
+        getter values : Array(AggVal)
+
+        def initialize(@key : Array(KeyScalar), @values : Array(AggVal))
+        end
+      end
 
       private class AggCell
         property count : Int64 = 0_i64
         property sum_i64 : Int64 = 0_i64
+        property sum_u64 : UInt64 = 0_u64
         property sum_f64 : Float64 = 0.0
         property min_i64 : Int64 = Int64::MAX
         property max_i64 : Int64 = Int64::MIN
+        property min_u64 : UInt64 = UInt64::MAX
+        property max_u64 : UInt64 = 0_u64
         property min_f64 : Float64 = Float64::INFINITY
         property max_f64 : Float64 = -Float64::INFINITY
         property min_str : String? = nil
         property max_str : String? = nil
         property has_value : Bool = false
+
+        # Lazy multisets maintained for MIN/MAX cells to support exact retractions.
+        property bag_i64 : Hash(Int64, Int64)? = nil
+        property bag_u64 : Hash(UInt64, Int64)? = nil
+        property bag_f64 : Hash(CanonicalFloat64, Int64)? = nil
+        property bag_str : Hash(String, Int64)? = nil
       end
 
       private class GroupState
         getter key_values : Array(KeyScalar)
         getter cells : Array(AggCell)
+        property row_count : Int64 = 0_i64
 
         def initialize(@key_values : Array(KeyScalar), num_aggs : Int32)
           @cells = Array(AggCell).new(num_aggs) { AggCell.new }
@@ -143,9 +215,11 @@ module Querious
       getter output_schema : Columnar::Schema
       getter debounce_interval : Time::Span
       getter pool : Columnar::MemoryPool
+      getter max_groups : Int32?
 
       @mutex = Mutex.new
       @groups = {} of Array(KeyScalar) => GroupState
+      @tracked_rows = {} of Int64 => TrackedRow
       @group_col_indices : Array(Int32)
       @agg_col_indices : Array(Int32?)
       @agg_out_types : Array(Columnar::DataType)
@@ -153,6 +227,7 @@ module Querious
       @deltas_folded = Atomic(Int64).new(0_i64)
       @delta_batches_folded = Atomic(Int64).new(0_i64)
       @replace_frames_emitted = Atomic(Int64).new(0_i64)
+      @groups_evicted = Atomic(Int64).new(0_i64)
 
       def initialize(
         @input_schema : Columnar::Schema,
@@ -160,7 +235,12 @@ module Querious
         @agg_specs : Array(LiveAggSpec),
         @debounce_interval : Time::Span = 100.milliseconds,
         @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @max_groups : Int32? = nil,
       )
+        if mg = @max_groups
+          raise ArgumentError.new("max_groups must be >= 1, got #{mg}") if mg < 1
+        end
+
         @group_col_indices = @group_columns.map { |name| @input_schema.index_of(name) }
         @agg_col_indices = @agg_specs.map do |spec|
           if col = spec.input_column
@@ -198,12 +278,19 @@ module Querious
         @replace_frames_emitted.get
       end
 
+      def groups_evicted : Int64
+        @groups_evicted.get
+      end
+
       def group_count : Int32
         @mutex.synchronize { @groups.size }
       end
 
       def reset : Nil
-        @mutex.synchronize { @groups.clear }
+        @mutex.synchronize do
+          @groups.clear
+          @tracked_rows.clear
+        end
       end
 
       # Seeds running state from a single pushed-down aggregate snapshot result
@@ -213,8 +300,9 @@ module Querious
       # For `AVG` specs, recovers exact `(sum, count)` using:
       # 1. `spec.snapshot_count_column` (if configured),
       # 2. the optional `count_column` parameter,
-      # 3. a companion `COUNT(col)` or `COUNT(*)` spec in `agg_specs`,
-      # 4. or `count = 1` fallback if no count column is available.
+      # 3. a companion `COUNT(col)` or `COUNT(*)` spec in `agg_specs`.
+      # Raises `ArgumentError` if an `AVG` spec has no available count column
+      # (use `seed_from_partial_snapshot` or include a count column).
       #
       # Does NOT release the caller's batches.
       def seed_from_snapshot(
@@ -231,12 +319,19 @@ module Querious
             sel = batch.selection
             grp_indices = @group_columns.map { |name| sch.index_of(name) }
 
-            # Locate aggregate value columns & companion count columns for AVG
+            # Locate aggregate value columns & required companion count columns for AVG
             val_indices = @agg_specs.map { |spec| sch.index_of(spec.alias_name) }
             avg_count_indices = @agg_specs.map do |spec|
               if spec.func.avg?
                 cname = spec.snapshot_count_column || count_column || infer_count_column_for(spec)
-                cname ? sch.index_of?(cname) : nil
+                cidx = cname ? sch.index_of?(cname) : nil
+                unless cidx
+                  raise ArgumentError.new(
+                    "IncrementalLiveAggregator AVG('#{spec.alias_name}') requires a count column in snapshot " \
+                    "(set snapshot_count_column, pass count_column:, include a companion COUNT spec, or use seed_from_partial_snapshot)"
+                  )
+                end
+                cidx
               else
                 nil
               end
@@ -245,8 +340,9 @@ module Querious
             batch.row_count.times do |logical_r|
               r = sel ? sel[logical_r].to_i32 : logical_r
               key = extract_key(batch, grp_indices, r)
-              state = @groups[key] ||= GroupState.new(key, @agg_specs.size)
+              state = get_or_create_group(key)
               seeded_groups += 1_i64
+              row_weight = 1_i64
 
               @agg_specs.each_with_index do |spec, a_idx|
                 col = batch[val_indices[a_idx]]
@@ -257,13 +353,18 @@ module Querious
                 when LiveAggFunc::CountAll, LiveAggFunc::Count
                   c = read_i64(col, r)
                   cell.count += c
-                  cell.has_value = true
+                  cell.has_value = cell.count > 0_i64
+                  row_weight = c if c > row_weight
                 when LiveAggFunc::Sum
-                  if @agg_out_types[a_idx].float?
+                  dt = @agg_out_types[a_idx]
+                  if dt.float?
                     cell.sum_f64 += read_f64(col, r)
+                  elsif unsigned_kind?(dt)
+                    cell.sum_u64 += read_u64(col, r)
                   else
                     cell.sum_i64 += read_i64(col, r)
                   end
+                  cell.count += 1_i64
                   cell.has_value = true
                 when LiveAggFunc::Min
                   fold_min(cell, col, r, @agg_out_types[a_idx])
@@ -271,19 +372,18 @@ module Querious
                   fold_max(cell, col, r, @agg_out_types[a_idx])
                 when LiveAggFunc::Avg
                   avg_val = read_f64(col, r)
-                  cnt = if cidx = avg_count_indices[a_idx]
-                          ccol = batch[cidx]
-                          ccol.null?(r) ? 0_i64 : read_i64(ccol, r)
-                        else
-                          1_i64
-                        end
+                  cidx = avg_count_indices[a_idx].not_nil!
+                  ccol = batch[cidx]
+                  cnt = ccol.null?(r) ? 0_i64 : read_i64(ccol, r)
                   if cnt > 0
                     cell.sum_f64 += avg_val * cnt.to_f64
                     cell.count += cnt
                     cell.has_value = true
+                    row_weight = cnt if cnt > row_weight
                   end
                 end
               end
+              state.row_count += row_weight
             end
           end
         end
@@ -311,8 +411,9 @@ module Querious
             batch.row_count.times do |logical_r|
               r = sel ? sel[logical_r].to_i32 : logical_r
               key = extract_key(batch, grp_indices, r)
-              state = @groups[key] ||= GroupState.new(key, @agg_specs.size)
+              state = get_or_create_group(key)
               seeded_groups += 1_i64
+              row_weight = 1_i64
 
               col_cursor = grp_count
               @agg_specs.each_with_index do |spec, a_idx|
@@ -322,18 +423,24 @@ module Querious
                   col = batch[col_cursor]
                   col_cursor += 1
                   unless col.null?(r)
-                    cell.count += read_i64(col, r)
-                    cell.has_value = true
+                    c = read_i64(col, r)
+                    cell.count += c
+                    cell.has_value = cell.count > 0_i64
+                    row_weight = c if c > row_weight
                   end
                 when LiveAggFunc::Sum
                   col = batch[col_cursor]
                   col_cursor += 1
                   unless col.null?(r)
-                    if @agg_out_types[a_idx].float?
+                    dt = @agg_out_types[a_idx]
+                    if dt.float?
                       cell.sum_f64 += read_f64(col, r)
+                    elsif unsigned_kind?(dt)
+                      cell.sum_u64 += read_u64(col, r)
                     else
                       cell.sum_i64 += read_i64(col, r)
                     end
+                    cell.count += 1_i64
                     cell.has_value = true
                   end
                 when LiveAggFunc::Min
@@ -354,10 +461,12 @@ module Querious
                       cell.sum_f64 += read_f64(sum_col, r)
                       cell.count += cnt
                       cell.has_value = true
+                      row_weight = cnt if cnt > row_weight
                     end
                   end
                 end
               end
+              state.row_count += row_weight
             end
           end
         end
@@ -367,8 +476,13 @@ module Querious
 
       # Incrementally folds a raw `HotOnly` delta `RecordBatch` (matching
       # `input_schema`) into the per-group state in $O(\Delta)$.
+      # When `start_row_id` is supplied, each row is tracked by `start_row_id + i`
+      # so subsequent `Update` / `Expire` frames can retract it cleanly.
       # Does NOT release `delta_batch`.
-      def fold_batch(delta_batch : Columnar::RecordBatch) : Int64
+      def fold_batch(
+        delta_batch : Columnar::RecordBatch,
+        start_row_id : Int64? = nil,
+      ) : Int64
         rc = delta_batch.row_count
         return 0_i64 if rc <= 0
 
@@ -377,51 +491,74 @@ module Querious
           rc.times do |logical_r|
             r = sel ? sel[logical_r].to_i32 : logical_r
             key = extract_key(delta_batch, @group_col_indices, r)
-            state = @groups[key] ||= GroupState.new(key, @agg_specs.size)
+            row_vals = extract_row_agg_values(delta_batch, r)
 
-            @agg_specs.each_with_index do |spec, a_idx|
-              cell = state.cells[a_idx]
-              case spec.func
-              when LiveAggFunc::CountAll
-                cell.count += 1_i64
-                cell.has_value = true
-              when LiveAggFunc::Count
-                col = delta_batch[@agg_col_indices[a_idx].not_nil!]
-                unless col.null?(r)
-                  cell.count += 1_i64
-                  cell.has_value = true
-                end
-              when LiveAggFunc::Sum
-                col = delta_batch[@agg_col_indices[a_idx].not_nil!]
-                unless col.null?(r)
-                  if @agg_out_types[a_idx].float?
-                    cell.sum_f64 += read_f64(col, r)
-                  else
-                    cell.sum_i64 += read_i64(col, r)
-                  end
-                  cell.has_value = true
-                end
-              when LiveAggFunc::Min
-                col = delta_batch[@agg_col_indices[a_idx].not_nil!]
-                fold_min(cell, col, r, @agg_out_types[a_idx]) unless col.null?(r)
-              when LiveAggFunc::Max
-                col = delta_batch[@agg_col_indices[a_idx].not_nil!]
-                fold_max(cell, col, r, @agg_out_types[a_idx]) unless col.null?(r)
-              when LiveAggFunc::Avg
-                col = delta_batch[@agg_col_indices[a_idx].not_nil!]
-                unless col.null?(r)
-                  cell.sum_f64 += read_f64(col, r)
-                  cell.count += 1_i64
-                  cell.has_value = true
-                end
+            if rid_base = start_row_id
+              rid = rid_base + logical_r.to_i64
+              if old = @tracked_rows.delete(rid)
+                retract_tracked_unlocked(old)
               end
+              @tracked_rows[rid] = TrackedRow.new(key, row_vals)
             end
+
+            state = get_or_create_group(key)
+            add_row_values(state, row_vals)
           end
         end
 
         @deltas_folded.add(rc.to_i64)
         @delta_batches_folded.add(1_i64)
         rc.to_i64
+      end
+
+      # Retracts every row in `delta_batch` (matching `input_schema`) from its
+      # group's aggregate state, removing groups whose row count reaches zero.
+      # Does NOT release `delta_batch`.
+      def retract_batch(delta_batch : Columnar::RecordBatch) : Int64
+        rc = delta_batch.row_count
+        return 0_i64 if rc <= 0
+
+        sel = delta_batch.selection
+        retracted = 0_i64
+        @mutex.synchronize do
+          rc.times do |logical_r|
+            r = sel ? sel[logical_r].to_i32 : logical_r
+            key = extract_key(delta_batch, @group_col_indices, r)
+            if state = @groups[key]?
+              row_vals = extract_row_agg_values(delta_batch, r)
+              retract_row_values(state, row_vals)
+              if state.row_count <= 0_i64
+                @groups.delete(key)
+              end
+              retracted += 1_i64
+            end
+          end
+        end
+
+        @deltas_folded.add(retracted)
+        retracted
+      end
+
+      # Applies a `FrameKind::Expire` retraction for a previously tracked `row_id`.
+      # Returns `true` if `row_id` was found and retracted, `false` otherwise.
+      def apply_expire(row_id : Int64) : Bool
+        found = @mutex.synchronize do
+          if old = @tracked_rows.delete(row_id)
+            retract_tracked_unlocked(old)
+            true
+          else
+            false
+          end
+        end
+        @deltas_folded.add(1_i64) if found
+        found
+      end
+
+      # Applies a `FrameKind::Update` frame: retracts previously tracked row(s)
+      # starting at `row_id` (if present) and folds the updated row(s) in `batch`.
+      # Does NOT release `batch`.
+      def apply_update(row_id : Int64?, batch : Columnar::RecordBatch) : Int64
+        fold_batch(batch, start_row_id: row_id)
       end
 
       # Materializes the current per-group aggregate state into an off-GC
@@ -460,8 +597,8 @@ module Querious
 
       # Attaches this incremental aggregator to a `HotOnly` delta `LiveStream`
       # (after seeding once from `snapshot_batches` or `snapshot_provider`),
-      # folding incoming `Append`/`Data` delta batches in $O(\Delta)$ and emitting
-      # debounced `FrameKind::Replace` frames on `debounce_interval`.
+      # folding incoming `Append`/`Data`/`Update`/`Expire` frames in $O(\Delta)$
+      # and emitting debounced `FrameKind::Replace` frames on `debounce_interval`.
       def run(
         delta_stream : LiveStream,
         snapshot_batches : Array(Columnar::RecordBatch)? = nil,
@@ -508,7 +645,7 @@ module Querious
               next unless sender.send(LiveFrame.replace(init_out, table: table))
             end
 
-            # 2. Fold incoming HotOnly delta Append batches in O(Delta) with debounced Replace emission
+            # 2. Fold incoming HotOnly delta frames in O(Delta) with debounced Replace emission
             dirty = false
             last_emit = Time.instant
             latest_wm : Int64? = nil
@@ -562,9 +699,10 @@ module Querious
                 if wm = frame.metadata.watermark_ns
                   latest_wm = wm
                 end
+                start_rid = frame.metadata.start_row_id
                 if b = frame.batch
                   begin
-                    if fold_batch(b) > 0
+                    if fold_batch(b, start_row_id: start_rid) > 0
                       dirty = true
                     end
                   ensure
@@ -572,6 +710,47 @@ module Querious
                   end
                 else
                   frame.release
+                end
+
+                if dirty && (Time.instant - last_emit) >= @debounce_interval
+                  out_batch = snapshot_batch(@pool)
+                  @replace_frames_emitted.add(1_i64)
+                  dirty = false
+                  last_emit = Time.instant
+                  break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
+                end
+              when FrameKind::Update
+                if wm = frame.metadata.watermark_ns
+                  latest_wm = wm
+                end
+                rid = frame.metadata.row_id
+                if b = frame.batch
+                  begin
+                    if apply_update(rid, b) > 0
+                      dirty = true
+                    end
+                  ensure
+                    frame.release
+                  end
+                else
+                  frame.release
+                end
+
+                if dirty && (Time.instant - last_emit) >= @debounce_interval
+                  out_batch = snapshot_batch(@pool)
+                  @replace_frames_emitted.add(1_i64)
+                  dirty = false
+                  last_emit = Time.instant
+                  break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
+                end
+              when FrameKind::Expire
+                if wm = frame.metadata.watermark_ns
+                  latest_wm = wm
+                end
+                rid = frame.metadata.row_id
+                frame.release
+                if rid && apply_expire(rid)
+                  dirty = true
                 end
 
                 if dirty && (Time.instant - last_emit) >= @debounce_interval
@@ -604,6 +783,176 @@ module Querious
             delta_stream.close
           end
         end
+      end
+
+      private def get_or_create_group(key : Array(KeyScalar)) : GroupState
+        if existing = @groups[key]?
+          return existing
+        end
+
+        if cap = @max_groups
+          while @groups.size >= cap
+            evicted_key = @groups.first_key
+            @groups.delete(evicted_key)
+            unless @tracked_rows.empty?
+              @tracked_rows.reject! { |_, tr| tr.key == evicted_key }
+            end
+            @groups_evicted.add(1_i64)
+          end
+        end
+
+        state = GroupState.new(key, @agg_specs.size)
+        @groups[key] = state
+        state
+      end
+
+      private def retract_tracked_unlocked(old : TrackedRow) : Nil
+        if state = @groups[old.key]?
+          retract_row_values(state, old.values)
+          if state.row_count <= 0_i64
+            @groups.delete(old.key)
+          end
+        end
+      end
+
+      private def extract_row_agg_values(batch : Columnar::RecordBatch, r : Int32) : Array(AggVal)
+        Array(AggVal).new(@agg_specs.size) do |a_idx|
+          spec = @agg_specs[a_idx]
+          case spec.func
+          when LiveAggFunc::CountAll
+            1_i64.as(AggVal)
+          when LiveAggFunc::Count
+            col = batch[@agg_col_indices[a_idx].not_nil!]
+            col.null?(r) ? nil : 1_i64.as(AggVal)
+          when LiveAggFunc::Sum
+            col = batch[@agg_col_indices[a_idx].not_nil!]
+            if col.null?(r)
+              nil
+            else
+              dt = @agg_out_types[a_idx]
+              if dt.float?
+                read_f64(col, r).as(AggVal)
+              elsif unsigned_kind?(dt)
+                read_u64(col, r).as(AggVal)
+              else
+                read_i64(col, r).as(AggVal)
+              end
+            end
+          when LiveAggFunc::Min, LiveAggFunc::Max
+            col = batch[@agg_col_indices[a_idx].not_nil!]
+            if col.null?(r)
+              nil
+            else
+              dt = @agg_out_types[a_idx]
+              if dt.kind.utf8_view?
+                read_str(col, r).as(AggVal)
+              elsif dt.float?
+                read_f64(col, r).as(AggVal)
+              elsif unsigned_kind?(dt)
+                read_u64(col, r).as(AggVal)
+              else
+                read_i64(col, r).as(AggVal)
+              end
+            end
+          when LiveAggFunc::Avg
+            col = batch[@agg_col_indices[a_idx].not_nil!]
+            col.null?(r) ? nil : read_f64(col, r).as(AggVal)
+          else
+            nil
+          end
+        end
+      end
+
+      private def add_row_values(state : GroupState, row_vals : Array(AggVal)) : Nil
+        state.row_count += 1_i64
+        @agg_specs.each_with_index do |spec, a_idx|
+          cell = state.cells[a_idx]
+          v = row_vals[a_idx]
+          case spec.func
+          when LiveAggFunc::CountAll
+            cell.count += 1_i64
+            cell.has_value = true
+          when LiveAggFunc::Count
+            unless v.nil?
+              cell.count += 1_i64
+              cell.has_value = true
+            end
+          when LiveAggFunc::Sum
+            unless v.nil?
+              dt = @agg_out_types[a_idx]
+              if dt.float?
+                cell.sum_f64 += v.as(Float64)
+              elsif unsigned_kind?(dt)
+                cell.sum_u64 += v.as(UInt64)
+              else
+                cell.sum_i64 += v.as(Int64)
+              end
+              cell.count += 1_i64
+              cell.has_value = true
+            end
+          when LiveAggFunc::Min
+            fold_min_val(cell, v, @agg_out_types[a_idx]) unless v.nil?
+          when LiveAggFunc::Max
+            fold_max_val(cell, v, @agg_out_types[a_idx]) unless v.nil?
+          when LiveAggFunc::Avg
+            unless v.nil?
+              cell.sum_f64 += v.as(Float64)
+              cell.count += 1_i64
+              cell.has_value = true
+            end
+          end
+        end
+      end
+
+      private def retract_row_values(state : GroupState, row_vals : Array(AggVal)) : Nil
+        state.row_count -= 1_i64 if state.row_count > 0_i64
+        @agg_specs.each_with_index do |spec, a_idx|
+          cell = state.cells[a_idx]
+          v = row_vals[a_idx]
+          case spec.func
+          when LiveAggFunc::CountAll
+            cell.count = cell.count > 0_i64 ? cell.count - 1_i64 : 0_i64
+            cell.has_value = cell.count > 0_i64
+          when LiveAggFunc::Count
+            unless v.nil?
+              cell.count = cell.count > 0_i64 ? cell.count - 1_i64 : 0_i64
+              cell.has_value = cell.count > 0_i64
+            end
+          when LiveAggFunc::Sum
+            unless v.nil?
+              dt = @agg_out_types[a_idx]
+              cell.count = cell.count > 0_i64 ? cell.count - 1_i64 : 0_i64
+              if dt.float?
+                cell.sum_f64 = cell.count == 0_i64 ? 0.0 : cell.sum_f64 - v.as(Float64)
+              elsif unsigned_kind?(dt)
+                uv = v.as(UInt64)
+                cell.sum_u64 = cell.sum_u64 >= uv ? cell.sum_u64 - uv : 0_u64
+              else
+                cell.sum_i64 = cell.count == 0_i64 ? 0_i64 : cell.sum_i64 - v.as(Int64)
+              end
+              cell.has_value = cell.count > 0_i64
+            end
+          when LiveAggFunc::Min
+            retract_minmax_val(cell, v, @agg_out_types[a_idx], is_min: true) unless v.nil?
+          when LiveAggFunc::Max
+            retract_minmax_val(cell, v, @agg_out_types[a_idx], is_min: false) unless v.nil?
+          when LiveAggFunc::Avg
+            unless v.nil?
+              cell.count = cell.count > 0_i64 ? cell.count - 1_i64 : 0_i64
+              if cell.count == 0_i64
+                cell.sum_f64 = 0.0
+                cell.has_value = false
+              else
+                cell.sum_f64 -= v.as(Float64)
+              end
+            end
+          end
+        end
+      end
+
+      @[AlwaysInline]
+      private def unsigned_kind?(dt : Columnar::DataType) : Bool
+        dt.kind.uint8? || dt.kind.uint16? || dt.kind.uint32? || dt.kind.uint64?
       end
 
       private def infer_count_column_for(avg_spec : LiveAggSpec) : String?
@@ -640,14 +989,14 @@ module Querious
         case col
         when Columnar::Int64Array    then col.raw_value(r)
         when Columnar::Int32Array    then col.raw_value(r)
-        when Columnar::Int16Array    then col.raw_value(r).to_i32
-        when Columnar::Int8Array     then col.raw_value(r).to_i32
+        when Columnar::Int16Array    then col.raw_value(r)
+        when Columnar::Int8Array     then col.raw_value(r)
         when Columnar::UInt64Array   then col.raw_value(r)
         when Columnar::UInt32Array   then col.raw_value(r)
-        when Columnar::UInt16Array   then col.raw_value(r).to_u32
-        when Columnar::UInt8Array    then col.raw_value(r).to_u32
-        when Columnar::Float64Array  then col.raw_value(r)
-        when Columnar::Float32Array  then col.raw_value(r)
+        when Columnar::UInt16Array   then col.raw_value(r)
+        when Columnar::UInt8Array    then col.raw_value(r)
+        when Columnar::Float64Array  then CanonicalFloat64.new(col.raw_value(r))
+        when Columnar::Float32Array  then CanonicalFloat32.new(col.raw_value(r))
         when Columnar::Utf8ViewArray then String.new(col.raw_bytes(r))
         when Columnar::BooleanArray  then col.raw_value(r)
         else
@@ -672,6 +1021,26 @@ module Querious
         when Columnar::Float32Array then col.raw_value(r).to_i64
         else
           raise UnsupportedError.new("IncrementalLiveAggregator cannot read Int64 from #{col.class}")
+        end
+      end
+
+      private def read_u64(col : Columnar::ColumnArray, r : Int32) : UInt64
+        if col.is_a?(Columnar::ConstantArray)
+          return read_u64(col.value, 0)
+        end
+        case col
+        when Columnar::UInt64Array  then col.raw_value(r)
+        when Columnar::UInt32Array  then col.raw_value(r).to_u64
+        when Columnar::UInt16Array  then col.raw_value(r).to_u64
+        when Columnar::UInt8Array   then col.raw_value(r).to_u64
+        when Columnar::Int64Array   then col.raw_value(r).to_u64
+        when Columnar::Int32Array   then col.raw_value(r).to_u64
+        when Columnar::Int16Array   then col.raw_value(r).to_u64
+        when Columnar::Int8Array    then col.raw_value(r).to_u64
+        when Columnar::Float64Array then col.raw_value(r).to_u64
+        when Columnar::Float32Array then col.raw_value(r).to_u64
+        else
+          raise UnsupportedError.new("IncrementalLiveAggregator cannot read UInt64 from #{col.class}")
         end
       end
 
@@ -703,20 +1072,61 @@ module Querious
       end
 
       private def fold_min(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
+        val : AggVal = if dt.kind.utf8_view?
+                         read_str(col, r)
+                       elsif dt.float?
+                         read_f64(col, r)
+                       elsif unsigned_kind?(dt)
+                         read_u64(col, r)
+                       else
+                         read_i64(col, r)
+                       end
+        fold_min_val(cell, val, dt)
+      end
+
+      private def fold_max(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
+        val : AggVal = if dt.kind.utf8_view?
+                         read_str(col, r)
+                       elsif dt.float?
+                         read_f64(col, r)
+                       elsif unsigned_kind?(dt)
+                         read_u64(col, r)
+                       else
+                         read_i64(col, r)
+                       end
+        fold_max_val(cell, val, dt)
+      end
+
+      private def fold_min_val(cell : AggCell, val : AggVal, dt : Columnar::DataType) : Nil
         if dt.kind.utf8_view?
-          s = read_str(col, r)
+          s = val.as(String)
+          bag = cell.bag_str ||= {} of String => Int64
+          bag[s] = (bag[s]? || 0_i64) + 1_i64
           if !cell.has_value || (cur = cell.min_str).nil? || s < cur
             cell.min_str = s
             cell.has_value = true
           end
         elsif dt.float?
-          v = read_f64(col, r)
+          v = val.as(Float64)
+          bag = cell.bag_f64 ||= {} of CanonicalFloat64 => Int64
+          cf = CanonicalFloat64.new(v)
+          bag[cf] = (bag[cf]? || 0_i64) + 1_i64
           if !cell.has_value || v < cell.min_f64
             cell.min_f64 = v
             cell.has_value = true
           end
+        elsif unsigned_kind?(dt)
+          v = val.as(UInt64)
+          bag = cell.bag_u64 ||= {} of UInt64 => Int64
+          bag[v] = (bag[v]? || 0_i64) + 1_i64
+          if !cell.has_value || v < cell.min_u64
+            cell.min_u64 = v
+            cell.has_value = true
+          end
         else
-          v = read_i64(col, r)
+          v = val.as(Int64)
+          bag = cell.bag_i64 ||= {} of Int64 => Int64
+          bag[v] = (bag[v]? || 0_i64) + 1_i64
           if !cell.has_value || v < cell.min_i64
             cell.min_i64 = v
             cell.has_value = true
@@ -724,24 +1134,140 @@ module Querious
         end
       end
 
-      private def fold_max(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
+      private def fold_max_val(cell : AggCell, val : AggVal, dt : Columnar::DataType) : Nil
         if dt.kind.utf8_view?
-          s = read_str(col, r)
+          s = val.as(String)
+          bag = cell.bag_str ||= {} of String => Int64
+          bag[s] = (bag[s]? || 0_i64) + 1_i64
           if !cell.has_value || (cur = cell.max_str).nil? || s > cur
             cell.max_str = s
             cell.has_value = true
           end
         elsif dt.float?
-          v = read_f64(col, r)
+          v = val.as(Float64)
+          bag = cell.bag_f64 ||= {} of CanonicalFloat64 => Int64
+          cf = CanonicalFloat64.new(v)
+          bag[cf] = (bag[cf]? || 0_i64) + 1_i64
           if !cell.has_value || v > cell.max_f64
             cell.max_f64 = v
             cell.has_value = true
           end
+        elsif unsigned_kind?(dt)
+          v = val.as(UInt64)
+          bag = cell.bag_u64 ||= {} of UInt64 => Int64
+          bag[v] = (bag[v]? || 0_i64) + 1_i64
+          if !cell.has_value || v > cell.max_u64
+            cell.max_u64 = v
+            cell.has_value = true
+          end
         else
-          v = read_i64(col, r)
+          v = val.as(Int64)
+          bag = cell.bag_i64 ||= {} of Int64 => Int64
+          bag[v] = (bag[v]? || 0_i64) + 1_i64
           if !cell.has_value || v > cell.max_i64
             cell.max_i64 = v
             cell.has_value = true
+          end
+        end
+      end
+
+      private def retract_minmax_val(cell : AggCell, val : AggVal, dt : Columnar::DataType, is_min : Bool) : Nil
+        if dt.kind.utf8_view?
+          bag = cell.bag_str
+          return unless bag
+          s = val.as(String)
+          if c = bag[s]?
+            if c <= 1_i64
+              bag.delete(s)
+            else
+              bag[s] = c - 1_i64
+            end
+          end
+          if bag.empty?
+            cell.has_value = false
+            cell.min_str = nil
+            cell.max_str = nil
+          elsif is_min && cell.min_str == s && !bag.has_key?(s)
+            best_s : String? = nil
+            bag.each_key { |k| best_s = k if best_s.nil? || k < best_s }
+            cell.min_str = best_s
+          elsif !is_min && cell.max_str == s && !bag.has_key?(s)
+            best_s2 : String? = nil
+            bag.each_key { |k| best_s2 = k if best_s2.nil? || k > best_s2 }
+            cell.max_str = best_s2
+          end
+        elsif dt.float?
+          bag = cell.bag_f64
+          return unless bag
+          v = val.as(Float64)
+          cf = CanonicalFloat64.new(v)
+          if c = bag[cf]?
+            if c <= 1_i64
+              bag.delete(cf)
+            else
+              bag[cf] = c - 1_i64
+            end
+          end
+          if bag.empty?
+            cell.has_value = false
+            cell.min_f64 = Float64::INFINITY
+            cell.max_f64 = -Float64::INFINITY
+          elsif is_min && !bag.has_key?(cf)
+            best_f = Float64::INFINITY
+            bag.each_key { |k| best_f = k.value if k.value < best_f }
+            cell.min_f64 = best_f
+          elsif !is_min && !bag.has_key?(cf)
+            best_f2 = -Float64::INFINITY
+            bag.each_key { |k| best_f2 = k.value if k.value > best_f2 }
+            cell.max_f64 = best_f2
+          end
+        elsif unsigned_kind?(dt)
+          bag = cell.bag_u64
+          return unless bag
+          v = val.as(UInt64)
+          if c = bag[v]?
+            if c <= 1_i64
+              bag.delete(v)
+            else
+              bag[v] = c - 1_i64
+            end
+          end
+          if bag.empty?
+            cell.has_value = false
+            cell.min_u64 = UInt64::MAX
+            cell.max_u64 = 0_u64
+          elsif is_min && cell.min_u64 == v && !bag.has_key?(v)
+            best_u = UInt64::MAX
+            bag.each_key { |k| best_u = k if k < best_u }
+            cell.min_u64 = best_u
+          elsif !is_min && cell.max_u64 == v && !bag.has_key?(v)
+            best_u2 = 0_u64
+            bag.each_key { |k| best_u2 = k if k > best_u2 }
+            cell.max_u64 = best_u2
+          end
+        else
+          bag = cell.bag_i64
+          return unless bag
+          v = val.as(Int64)
+          if c = bag[v]?
+            if c <= 1_i64
+              bag.delete(v)
+            else
+              bag[v] = c - 1_i64
+            end
+          end
+          if bag.empty?
+            cell.has_value = false
+            cell.min_i64 = Int64::MAX
+            cell.max_i64 = Int64::MIN
+          elsif is_min && cell.min_i64 == v && !bag.has_key?(v)
+            best_i = Int64::MAX
+            bag.each_key { |k| best_i = k if k < best_i }
+            cell.min_i64 = best_i
+          elsif !is_min && cell.max_i64 == v && !bag.has_key?(v)
+            best_i2 = Int64::MIN
+            bag.each_key { |k| best_i2 = k if k > best_i2 }
+            cell.max_i64 = best_i2
           end
         end
       end
@@ -771,17 +1297,35 @@ module Querious
         when .int32?, .date32?
           vals = states.map { |st| st.key_values[g_idx].as(Int32?) }
           Columnar::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
+        when .int16?
+          vals = states.map { |st| st.key_values[g_idx].as(Int16?) }
+          Columnar::Int16Array.from_nullable(vals, pool: pool)
+        when .int8?
+          vals = states.map { |st| st.key_values[g_idx].as(Int8?) }
+          Columnar::Int8Array.from_nullable(vals, pool: pool)
         when .uint64?
           vals = states.map { |st| st.key_values[g_idx].as(UInt64?) }
           Columnar::UInt64Array.from_nullable(vals, pool: pool)
         when .uint32?
           vals = states.map { |st| st.key_values[g_idx].as(UInt32?) }
           Columnar::UInt32Array.from_nullable(vals, pool: pool)
+        when .uint16?
+          vals = states.map { |st| st.key_values[g_idx].as(UInt16?) }
+          Columnar::UInt16Array.from_nullable(vals, pool: pool)
+        when .uint8?
+          vals = states.map { |st| st.key_values[g_idx].as(UInt8?) }
+          Columnar::UInt8Array.from_nullable(vals, pool: pool)
         when .float64?
-          vals = states.map { |st| st.key_values[g_idx].as(Float64?) }
+          vals = states.map do |st|
+            v = st.key_values[g_idx]
+            v.nil? ? nil : v.as(CanonicalFloat64).value
+          end
           Columnar::Float64Array.from_nullable(vals, pool: pool)
         when .float32?
-          vals = states.map { |st| st.key_values[g_idx].as(Float32?) }
+          vals = states.map do |st|
+            v = st.key_values[g_idx]
+            v.nil? ? nil : v.as(CanonicalFloat32).value
+          end
           Columnar::Float32Array.from_nullable(vals, pool: pool)
         when .boolean?
           vals = states.map { |st| st.key_values[g_idx].as(Bool?) }
@@ -806,6 +1350,9 @@ module Querious
           if dt.float?
             vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_f64 : nil }
             Columnar::Float64Array.from_nullable(vals, pool: pool)
+          elsif unsigned_kind?(dt)
+            vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_u64 : nil }
+            Columnar::UInt64Array.from_nullable(vals, pool: pool)
           else
             vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_i64 : nil }
             Columnar::Int64Array.from_nullable(vals, pool: pool)
@@ -870,18 +1417,42 @@ module Querious
             c.has_value ? (is_min ? c.min_i64.to_i32 : c.max_i64.to_i32) : nil
           end
           Columnar::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
+        when .int16?
+          vals = states.map do |st|
+            c = st.cells[a_idx]
+            c.has_value ? (is_min ? c.min_i64.to_i16 : c.max_i64.to_i16) : nil
+          end
+          Columnar::Int16Array.from_nullable(vals, pool: pool)
+        when .int8?
+          vals = states.map do |st|
+            c = st.cells[a_idx]
+            c.has_value ? (is_min ? c.min_i64.to_i8 : c.max_i64.to_i8) : nil
+          end
+          Columnar::Int8Array.from_nullable(vals, pool: pool)
         when .uint64?
           vals = states.map do |st|
             c = st.cells[a_idx]
-            c.has_value ? (is_min ? c.min_i64.to_u64 : c.max_i64.to_u64) : nil
+            c.has_value ? (is_min ? c.min_u64 : c.max_u64) : nil
           end
           Columnar::UInt64Array.from_nullable(vals, pool: pool)
         when .uint32?
           vals = states.map do |st|
             c = st.cells[a_idx]
-            c.has_value ? (is_min ? c.min_i64.to_u32 : c.max_i64.to_u32) : nil
+            c.has_value ? (is_min ? c.min_u64.to_u32 : c.max_u64.to_u32) : nil
           end
           Columnar::UInt32Array.from_nullable(vals, pool: pool)
+        when .uint16?
+          vals = states.map do |st|
+            c = st.cells[a_idx]
+            c.has_value ? (is_min ? c.min_u64.to_u16 : c.max_u64.to_u16) : nil
+          end
+          Columnar::UInt16Array.from_nullable(vals, pool: pool)
+        when .uint8?
+          vals = states.map do |st|
+            c = st.cells[a_idx]
+            c.has_value ? (is_min ? c.min_u64.to_u8 : c.max_u64.to_u8) : nil
+          end
+          Columnar::UInt8Array.from_nullable(vals, pool: pool)
         else
           vals = states.map do |st|
             c = st.cells[a_idx]

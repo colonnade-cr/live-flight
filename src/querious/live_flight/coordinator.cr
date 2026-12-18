@@ -20,6 +20,7 @@ module Querious
     class ClusterQueryCoordinator
       getter membership : Cluster::ClusterMembership
       getter leg_timeout : Time::Span
+      getter live_idle_timeout : Time::Span?
       getter client_pool : Flight::FlightClientPool
       getter tenant_id : String?
       getter auth_token : String?
@@ -34,6 +35,7 @@ module Querious
         @tenant_id : String? = nil,
         @auth_token : String? = nil,
         headers : Hash(String, String) = {} of String => String,
+        @live_idle_timeout : Time::Span? = nil,
       )
         @headers = headers.dup
         if cp = client_pool
@@ -163,6 +165,7 @@ module Querious
         query_max_time_ns : Int64? = nil,
         hot_retention_ns : Int64? = nil,
         target_peers : Array(Cluster::PeerInfo)? = nil,
+        live_idle_timeout : Time::Span? = nil,
       ) : LiveStream
         remote_fn = ->(peer : Cluster::PeerInfo) : LiveStream {
           remote_flight_leg(
@@ -190,6 +193,7 @@ module Querious
             query_max_time_ns: query_max_time_ns,
             hot_retention_ns: hot_retention_ns,
             target_peers: target_peers,
+            live_idle_timeout: live_idle_timeout,
           )
         else
           legs = [] of LiveStream
@@ -204,7 +208,7 @@ module Querious
                       role ? @membership.live_peers_with_role(role) : @membership.live_peers
                     end
             peers.each do |peer|
-              legs << wrap_remote_leg(peer, live, remote_fn, capacity, leg_headers)
+              legs << wrap_remote_leg(peer, live, remote_fn, capacity, leg_headers, live_idle_timeout)
             end
           end
           StreamMultiplexer.merge_legs(legs, live: live, capacity: capacity)
@@ -224,6 +228,7 @@ module Querious
         query_max_time_ns : Int64? = nil,
         hot_retention_ns : Int64? = nil,
         target_peers : Array(Cluster::PeerInfo)? = nil,
+        live_idle_timeout : Time::Span? = nil,
       ) : LiveStream
         legs = [] of LiveStream
         leg_headers = build_leg_headers(tenant_id: tenant_id, auth_token: auth_token, headers: headers)
@@ -239,14 +244,14 @@ module Querious
             end
             tp.each do |peer|
               next if peer.node_id == @membership.node_id
-              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
+              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers, live_idle_timeout)
             end
           else
             legs << wrap_local_leg("local_hot", live, local_hot, capacity, leg_headers)
 
             peers = role ? @membership.live_peers_with_role(role) : @membership.live_peers
             peers.each do |peer|
-              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers)
+              legs << wrap_remote_leg(peer, live, remote_hot, capacity, leg_headers, live_idle_timeout)
             end
           end
         end
@@ -331,6 +336,7 @@ module Querious
         remote_hot : Proc(Cluster::PeerInfo, LiveStream),
         capacity : Int32,
         leg_headers : Hash(String, String) = {} of String => String,
+        live_idle_timeout : Time::Span? = nil,
       ) : LiveStream
         holder = LegStreamHolder.new
         cancel = CancellationToken.new
@@ -410,8 +416,25 @@ module Querious
             end
 
             if live
-              while (frame = ps.next_frame)
-                break unless sender.send(frame)
+              eff_idle = live_idle_timeout || @live_idle_timeout
+              if eff_idle
+                loop do
+                  break if sender.cancelled?
+                  res = ps.next_frame_with_timeout(eff_idle)
+                  case res
+                  when :timeout
+                    emit_peer_unavailable(sender, peer, "live leg idle timeout after #{eff_idle}", live)
+                    break
+                  when nil
+                    break
+                  when LiveFrame
+                    break unless sender.send(res)
+                  end
+                end
+              else
+                while (frame = ps.next_frame)
+                  break unless sender.send(frame)
+                end
               end
             else
               loop do

@@ -65,13 +65,22 @@ module Querious
 
       MAX_TYPE_DEPTH = 64
 
-      # Encodes `FrameMetadata` into exact Rust `bincode` v1 `SeqlMetadata` bytes.
-      #
-      # When `primary_table` is supplied and matches `meta.table`, the `table`
-      # field is encoded as `None` (`0_u8`), matching Rust `sequins-flight`
-      # convention where the primary table is `None` and auxiliary tables are
-      # `Some("alias")`.
-      def encode(meta : FrameMetadata, primary_table : String? = nil) : Bytes
+      # Optional v2 trailing extension magic ("QLV2") appended AFTER a valid
+      # Rust bincode v1 `SeqlMetadata` payload when `seq_id` or rich Querious
+      # column types (Int8/16/32, UInt8/16/32, Float32, Date32, Timestamp/Duration
+      # unit & timezone) need lossless preservation without breaking v1 decoders.
+      V2_MAGIC          = Bytes[0x51_u8, 0x4C_u8, 0x56_u8, 0x32_u8] # "QLV2"
+      V2_FLAG_SEQ_ID    = 0x01_u8
+      V2_FLAG_COL_TYPES = 0x02_u8
+
+      # Encodes `FrameMetadata` into exact Rust `bincode` v1 `SeqlMetadata` bytes,
+      # appending an optional v2 trailer only when needed to preserve `seq_id` or
+      # non-v1-native column types (set `v1_only: true` to force bare v1 output).
+      def encode(
+        meta : FrameMetadata,
+        primary_table : String? = nil,
+        v1_only : Bool = false,
+      ) : Bytes
         io = IO::Memory.new
         table = effective_table(meta.table, primary_table)
 
@@ -123,106 +132,165 @@ module Querious
           write_string(io, meta.warning_message || "")
         end
 
+        unless v1_only
+          has_seq = !meta.seq_id.nil?
+          cols = meta.kind.schema? ? meta.columns : nil
+          has_rich_types = cols ? cols.any? { |c| needs_v2_type_preservation?(c.data_type) } : false
+          if has_seq || has_rich_types
+            flags = 0_u8
+            flags |= V2_FLAG_SEQ_ID if has_seq
+            flags |= V2_FLAG_COL_TYPES if has_rich_types
+            io.write(V2_MAGIC)
+            write_u8(io, flags)
+            if sid = meta.seq_id
+              write_u64(io, sid)
+            end
+            if has_rich_types && cols
+              write_u64(io, cols.size.to_u64)
+              cols.each { |c| write_string(io, canonical_type_string(c.data_type)) }
+            end
+          end
+        end
+
         io.to_slice
       end
 
-      # Decodes Rust `bincode` v1 `SeqlMetadata` bytes into `FrameMetadata`.
+      # Decodes Rust `bincode` v1 `SeqlMetadata` bytes (plus optional QLV2 extension trailer)
+      # into `FrameMetadata`.
       def decode(bytes : Bytes) : FrameMetadata
         raise Error.new("Empty bincode SeqlMetadata payload") if bytes.empty?
         reader = Reader.new(bytes)
         tag = reader.read_u32
 
-        case tag
-        when TAG_SCHEMA
-          table = reader.read_option_string
-          shape = u32_to_response_shape(reader.read_u32)
-          columns = read_column_defs(reader, 0)
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Schema,
-            table: table,
-            shape: shape,
-            columns: columns,
-            watermark_ns: watermark_ns,
+        meta = case tag
+               when TAG_SCHEMA
+                 table = reader.read_option_string
+                 shape = u32_to_response_shape(reader.read_u32)
+                 columns = read_column_defs(reader, 0)
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Schema,
+                   table: table,
+                   shape: shape,
+                   columns: columns,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_DATA
+                 table = reader.read_option_string
+                 FrameMetadata.new(
+                   kind: FrameKind::Data,
+                   table: table,
+                 )
+               when TAG_APPEND
+                 table = reader.read_option_string
+                 start_row_id = reader.read_u64.to_i64!
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Append,
+                   table: table,
+                   start_row_id: start_row_id,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_UPDATE
+                 table = reader.read_option_string
+                 row_id = reader.read_u64.to_i64!
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Update,
+                   table: table,
+                   row_id: row_id,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_EXPIRE
+                 table = reader.read_option_string
+                 row_id = reader.read_u64.to_i64!
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Expire,
+                   table: table,
+                   row_id: row_id,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_REPLACE
+                 table = reader.read_option_string
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Replace,
+                   table: table,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_HEARTBEAT
+                 watermark_ns = reader.read_u64.to_i64!
+                 FrameMetadata.new(
+                   kind: FrameKind::Heartbeat,
+                   watermark_ns: watermark_ns,
+                 )
+               when TAG_COMPLETE
+                 execution_time_us = reader.read_u64.to_i64!
+                 rows_scanned = reader.read_u64.to_i64!
+                 bytes_read = reader.read_u64.to_i64!
+                 rows_returned = reader.read_u64.to_i64!
+                 warning_count = reader.read_u32.to_i64
+                 stats = QueryStats.new(
+                   rows_returned: rows_returned,
+                   execution_time_us: execution_time_us,
+                   warning_count: warning_count,
+                   rows_scanned: rows_scanned,
+                   bytes_read: bytes_read,
+                 )
+                 FrameMetadata.new(
+                   kind: FrameKind::Complete,
+                   stats: stats,
+                 )
+               when TAG_WARNING
+                 code = reader.read_u32
+                 message = reader.read_string
+                 FrameMetadata.new(
+                   kind: FrameKind::Warning,
+                   warning_code: u32_to_warning_code(code),
+                   warning_message: message,
+                 )
+               else
+                 raise Error.new("Unknown bincode SeqlMetadata variant discriminant: #{tag}")
+               end
+
+        # Optional QLV2 trailing metadata (backward-compatible with pure v1 payloads)
+        if reader.remaining >= 5 && reader.peek_bytes(4) == V2_MAGIC
+          reader.skip(4)
+          flags = reader.read_u8
+          seq_id : UInt64? = nil
+          if (flags & V2_FLAG_SEQ_ID) != 0_u8
+            seq_id = reader.read_u64
+          end
+          cols = meta.columns
+          if (flags & V2_FLAG_COL_TYPES) != 0_u8
+            cnt = reader.read_u64
+            if cnt > (reader.remaining // 8).to_u64
+              raise Error.new("Truncated QLV2 column types vector: count #{cnt}")
+            end
+            exact_types = Array(String).new(cnt.to_i32) { reader.read_string }
+            if cols && cols.size == exact_types.size
+              cols = Array(ColumnDef).new(cols.size) do |i|
+                ColumnDef.new(cols[i].name, exact_types[i], cols[i].role)
+              end
+            end
+          end
+          meta = FrameMetadata.new(
+            kind: meta.kind,
+            table: meta.table,
+            shape: meta.shape,
+            columns: cols,
+            watermark_ns: meta.watermark_ns,
+            start_row_id: meta.start_row_id,
+            row_id: meta.row_id,
+            warning_code: meta.warning_code,
+            warning_message: meta.warning_message,
+            stats: meta.stats,
+            seq_id: seq_id || meta.seq_id,
           )
-        when TAG_DATA
-          table = reader.read_option_string
-          FrameMetadata.new(
-            kind: FrameKind::Data,
-            table: table,
-          )
-        when TAG_APPEND
-          table = reader.read_option_string
-          start_row_id = reader.read_u64.to_i64!
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Append,
-            table: table,
-            start_row_id: start_row_id,
-            watermark_ns: watermark_ns,
-          )
-        when TAG_UPDATE
-          table = reader.read_option_string
-          row_id = reader.read_u64.to_i64!
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Update,
-            table: table,
-            row_id: row_id,
-            watermark_ns: watermark_ns,
-          )
-        when TAG_EXPIRE
-          table = reader.read_option_string
-          row_id = reader.read_u64.to_i64!
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Expire,
-            table: table,
-            row_id: row_id,
-            watermark_ns: watermark_ns,
-          )
-        when TAG_REPLACE
-          table = reader.read_option_string
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Replace,
-            table: table,
-            watermark_ns: watermark_ns,
-          )
-        when TAG_HEARTBEAT
-          watermark_ns = reader.read_u64.to_i64!
-          FrameMetadata.new(
-            kind: FrameKind::Heartbeat,
-            watermark_ns: watermark_ns,
-          )
-        when TAG_COMPLETE
-          execution_time_us = reader.read_u64.to_i64!
-          rows_scanned = reader.read_u64.to_i64!
-          bytes_read = reader.read_u64.to_i64!
-          rows_returned = reader.read_u64.to_i64!
-          warning_count = reader.read_u32.to_i64
-          stats = QueryStats.new(
-            rows_returned: rows_returned,
-            execution_time_us: execution_time_us,
-            warning_count: warning_count,
-            rows_scanned: rows_scanned,
-            bytes_read: bytes_read,
-          )
-          FrameMetadata.new(
-            kind: FrameKind::Complete,
-            stats: stats,
-          )
-        when TAG_WARNING
-          code = reader.read_u32
-          message = reader.read_string
-          FrameMetadata.new(
-            kind: FrameKind::Warning,
-            warning_code: u32_to_warning_code(code),
-            warning_message: message,
-          )
-        else
-          raise Error.new("Unknown bincode SeqlMetadata variant discriminant: #{tag}")
         end
+
+        meta
       end
 
       # Maps `ResponseShape` to its exact Rust `seql_ast::schema::ResponseShape` discriminant.
@@ -301,6 +369,8 @@ module Querious
         when "schema_resolution_fallback"                      then 3_u32
         when "execution_error", "local_leg_error", "leg_error" then 4_u32
         when "peer_unavailable"                                then 5_u32
+        when "slow_consumer"                                   then 6_u32
+        when "replay_gap"                                      then 7_u32
         else
           1_u32
         end
@@ -315,6 +385,8 @@ module Querious
         when 3_u32 then "schema_resolution_fallback"
         when 4_u32 then "execution_error"
         when 5_u32 then "peer_unavailable"
+        when 6_u32 then "slow_consumer"
+        when 7_u32 then "replay_gap"
         else
           code.to_s
         end
@@ -424,6 +496,55 @@ module Querious
         else
           Columnar::DataType.utf8_view
         end
+      end
+
+      # Returns `true` if `type_str` carries precision, width, or temporal metadata
+      # that bare Rust bincode v1 `SeqlDataType` would otherwise lose (e.g., Int8/16/32,
+      # UInt8/16/32, Float32, Date32, BinaryView, non-Nanosecond/timezone Timestamp/Duration).
+      private def needs_v2_type_preservation?(type_str : String, depth : Int32 = 0) : Bool
+        return false if depth > MAX_TYPE_DEPTH
+        s = type_str.strip
+        lower = s.downcase
+
+        if list_inner = extract_wrapped(s, "list")
+          return needs_v2_type_preservation?(list_inner, depth + 1)
+        end
+        if struct_inner = extract_wrapped(s, "struct")
+          return parse_struct_columns(struct_inner).any? { |c| needs_v2_type_preservation?(c.data_type, depth + 1) }
+        end
+        if lower.starts_with?("timestamp(")
+          unit, tz = parse_timestamp_args(s)
+          return !unit.nanosecond? || !tz.nil?
+        end
+        if lower.starts_with?("duration(")
+          unit = parse_time_unit_arg(s)
+          return !unit.nanosecond?
+        end
+
+        case lower
+        when "int8", "i8", "int16", "i16", "int32", "i32",
+             "uint8", "u8", "uint16", "u16", "uint32", "u32",
+             "float32", "f32", "date32", "binaryview", "binary", "null"
+          true
+        else
+          false
+        end
+      end
+
+      private def canonical_type_string(type_str : String) : String
+        s = type_str.strip
+        lower = s.downcase
+        return "Status" if lower == "status"
+        return "SpanKind" if lower == "spankind" || lower == "span_kind"
+        return "Severity" if lower == "severity"
+        if list_inner = extract_wrapped(s, "list")
+          return "List<#{canonical_type_string(list_inner)}>"
+        end
+        if struct_inner = extract_wrapped(s, "struct")
+          cols = parse_struct_columns(struct_inner)
+          return "Struct<#{cols.map { |c| "#{c.name}: #{canonical_type_string(c.data_type)}" }.join(", ")}>"
+        end
+        columnar_data_type(s).to_s
       end
 
       private def effective_table(table : String?, primary_table : String?) : String?
@@ -638,6 +759,16 @@ module Querious
 
         def remaining : Int32
           @bytes.size - @pos
+        end
+
+        def peek_bytes(n : Int32) : Bytes
+          ensure_available(n)
+          @bytes[@pos, n]
+        end
+
+        def skip(n : Int32) : Nil
+          ensure_available(n)
+          @pos += n
         end
 
         def read_u8 : UInt8
