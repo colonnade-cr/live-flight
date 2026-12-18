@@ -654,34 +654,34 @@ module Querious
               break if sender.cancelled?
 
               frame : LiveFrame? = if dirty
-                                     elapsed = Time.instant - last_emit
-                                     rem = @debounce_interval - elapsed
-                                     if rem <= Time::Span::ZERO
-                                       out_batch = snapshot_batch(@pool)
-                                       @replace_frames_emitted.add(1_i64)
-                                       dirty = false
-                                       last_emit = Time.instant
-                                       break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
-                                       next
-                                     end
+                elapsed = Time.instant - last_emit
+                rem = @debounce_interval - elapsed
+                if rem <= Time::Span::ZERO
+                  out_batch = snapshot_batch(@pool)
+                  @replace_frames_emitted.add(1_i64)
+                  dirty = false
+                  last_emit = Time.instant
+                  break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
+                  next
+                end
 
-                                     res = delta_stream.next_frame_with_timeout(rem)
-                                     case res
-                                     when :timeout
-                                       out_batch = snapshot_batch(@pool)
-                                       @replace_frames_emitted.add(1_i64)
-                                       dirty = false
-                                       last_emit = Time.instant
-                                       break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
-                                       next
-                                     when nil
-                                       nil
-                                     when LiveFrame
-                                       res
-                                     end
-                                   else
-                                     delta_stream.next_frame
-                                   end
+                res = delta_stream.next_frame_with_timeout(rem)
+                case res
+                when :timeout
+                  out_batch = snapshot_batch(@pool)
+                  @replace_frames_emitted.add(1_i64)
+                  dirty = false
+                  last_emit = Time.instant
+                  break unless sender.send(LiveFrame.replace(out_batch, table: table, watermark_ns: latest_wm))
+                  next
+                when nil
+                  nil
+                when LiveFrame
+                  res
+                end
+              else
+                delta_stream.next_frame
+              end
 
               if frame.nil?
                 # Delta stream ended: flush any pending dirty state cleanly
@@ -1073,27 +1073,27 @@ module Querious
 
       private def fold_min(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
         val : AggVal = if dt.kind.utf8_view?
-                         read_str(col, r)
-                       elsif dt.float?
-                         read_f64(col, r)
-                       elsif unsigned_kind?(dt)
-                         read_u64(col, r)
-                       else
-                         read_i64(col, r)
-                       end
+          read_str(col, r)
+        elsif dt.float?
+          read_f64(col, r)
+        elsif unsigned_kind?(dt)
+          read_u64(col, r)
+        else
+          read_i64(col, r)
+        end
         fold_min_val(cell, val, dt)
       end
 
       private def fold_max(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
         val : AggVal = if dt.kind.utf8_view?
-                         read_str(col, r)
-                       elsif dt.float?
-                         read_f64(col, r)
-                       elsif unsigned_kind?(dt)
-                         read_u64(col, r)
-                       else
-                         read_i64(col, r)
-                       end
+          read_str(col, r)
+        elsif dt.float?
+          read_f64(col, r)
+        elsif unsigned_kind?(dt)
+          read_u64(col, r)
+        else
+          read_i64(col, r)
+        end
         fold_max_val(cell, val, dt)
       end
 
