@@ -1,3 +1,4 @@
+require "sync"
 require "querious-cluster"
 require "./stream"
 
@@ -21,7 +22,7 @@ module Querious
       getter membership : Cluster::ClusterMembership
       getter leg_timeout : Time::Span
       getter live_idle_timeout : Time::Span?
-      getter client_pool : Flight::FlightClientPool
+      getter client_pool : Arrow::Flight::FlightClientPool
       getter tenant_id : String?
       getter auth_token : String?
       getter headers : Hash(String, String)
@@ -31,7 +32,7 @@ module Querious
       def initialize(
         @membership : Cluster::ClusterMembership,
         @leg_timeout : Time::Span = 30.seconds,
-        client_pool : Flight::FlightClientPool? = nil,
+        client_pool : Arrow::Flight::FlightClientPool? = nil,
         @tenant_id : String? = nil,
         @auth_token : String? = nil,
         headers : Hash(String, String) = {} of String => String,
@@ -42,7 +43,7 @@ module Querious
           @client_pool = cp
           @owns_pool = false
         else
-          @client_pool = Flight::FlightClientPool.new(
+          @client_pool = Arrow::Flight::FlightClientPool.new(
             auth_token: @auth_token,
             headers: build_leg_headers,
             read_timeout: @leg_timeout,
@@ -95,8 +96,8 @@ module Querious
       # (no per-query TCP socket creation!), propagating tenant/auth headers.
       def remote_flight_leg(
         peer : Cluster::PeerInfo,
-        ticket : Flight::Ticket,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        ticket : Arrow::Flight::Ticket,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         tenant_id : String? = nil,
         auth_token : String? = nil,
         headers : Hash(String, String)? = nil,
@@ -152,11 +153,11 @@ module Querious
       # - When `target_peers` is provided (e.g. from `membership.route_ingesters`),
       #   fans out ONLY to those `RF` target peers instead of the full cluster.
       def scatter_gather_flight(
-        ticket : Flight::Ticket,
+        ticket : Arrow::Flight::Ticket,
         live : Bool = false,
         local_cold : Proc(LiveStream)? = nil,
         local_hot : Proc(LiveStream)? = nil,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         tenant_id : String? = nil,
         auth_token : String? = nil,
         headers : Hash(String, String)? = nil,
@@ -260,7 +261,7 @@ module Querious
       end
 
       private class LegStreamHolder
-        @mutex = Mutex.new
+        @mutex = Sync::Mutex.new
         @stream : LiveStream? = nil
         @closed : Bool = false
 
@@ -308,7 +309,7 @@ module Querious
             leg_stream = if leg_headers.empty?
                            provider.call
                          else
-                           Flight::RequestContext.with_current(Flight::RequestContext.new(leg_headers)) do
+                           Arrow::Flight::RequestContext.with_current(Arrow::Flight::RequestContext.new(leg_headers)) do
                              provider.call
                            end
                          end
@@ -358,7 +359,7 @@ module Querious
               ps = if leg_headers.empty?
                      remote_hot.call(peer)
                    else
-                     Flight::RequestContext.with_current(Flight::RequestContext.new(leg_headers)) do
+                     Arrow::Flight::RequestContext.with_current(Arrow::Flight::RequestContext.new(leg_headers)) do
                        remote_hot.call(peer)
                      end
                    end

@@ -71,31 +71,31 @@ struct FilterRow
   end
 end
 
-def make_event_schema : Columnar::Schema
-  Columnar::Schema.new([
-    Columnar::Field.new("id", Columnar::DataType.int64, nullable: false),
-    Columnar::Field.new("service", Columnar::DataType.utf8_view, nullable: false),
-    Columnar::Field.new("region", Columnar::DataType.utf8_view, nullable: false),
-    Columnar::Field.new("amount", Columnar::DataType.float64, nullable: true),
-    Columnar::Field.new("event_ts_ns", Columnar::DataType.int64, nullable: false),
+def make_event_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("event_ts_ns", Arrow::DataType.int64, nullable: false),
   ])
 end
 
 def build_event_batch(
-  schema : Columnar::Schema,
+  schema : Arrow::Schema,
   rows : Array(EventRecord),
-  pool : Columnar::MemoryPool,
+  pool : Arrow::MemoryPool,
   ops : Array(Int8)? = nil,
-) : Columnar::RecordBatch
+) : Arrow::RecordBatch
   cols = [
-    Columnar::Int64Array.from_values(rows.map(&.id), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.service), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Float64Array.from_nullable(rows.map(&.amount), pool: pool).as(Columnar::ColumnArray),
-    Columnar::Int64Array.from_values(rows.map(&.event_ts_ns), pool: pool).as(Columnar::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.id), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.service), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.region), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_nullable(rows.map(&.amount), pool: pool).as(Arrow::ColumnArray),
+    Arrow::Int64Array.from_values(rows.map(&.event_ts_ns), pool: pool).as(Arrow::ColumnArray),
   ]
-  ops_arr = ops ? Columnar::Int8Array.from_values(ops, pool: pool) : nil
-  Columnar::RecordBatch.new(schema, cols, rows.size, nil, ops_arr)
+  ops_arr = ops ? Arrow::Int8Array.from_values(ops, pool: pool) : nil
+  Arrow::RecordBatch.new(schema, cols, rows.size, nil, ops_arr)
 end
 
 # ---------------------------------------------------------------------------
@@ -104,10 +104,10 @@ end
 class ChannelChangelogTable
   include TableProvider
 
-  getter schema : Columnar::Schema
+  getter schema : Arrow::Schema
   @channel : Channel(StreamMessage)
 
-  def initialize(@schema : Columnar::Schema, @channel : Channel(StreamMessage))
+  def initialize(@schema : Arrow::Schema, @channel : Channel(StreamMessage))
   end
 
   def boundedness : Boundedness
@@ -123,8 +123,8 @@ class ChannelChangelogTable
   end
 
   private class ChannelChangelogScanExec < ExecutionPlan
-    getter full_schema : Columnar::Schema
-    getter schema : Columnar::Schema
+    getter full_schema : Arrow::Schema
+    getter schema : Arrow::Schema
     @channel : Channel(StreamMessage)
     @projection : Array(Int32)?
 
@@ -154,7 +154,7 @@ class ChannelChangelogTable
   end
 
   private class ChannelChangelogStream < RecordBatchStream
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
     @channel : Channel(StreamMessage)
     @projection : Array(Int32)?
     @cancellation : CancellationToken
@@ -167,7 +167,7 @@ class ChannelChangelogTable
       return EndOfStream.new if @closed.get || @cancellation.cancelled?
       msg = @channel.receive?
       return EndOfStream.new if msg.nil?
-      if msg.is_a?(Columnar::RecordBatch) && (proj = @projection)
+      if msg.is_a?(Arrow::RecordBatch) && (proj = @projection)
         projected = msg.project(proj)
         msg.release
         return projected
@@ -179,7 +179,7 @@ class ChannelChangelogTable
       return if @closed.swap(true)
       @cancellation.cancel
       while (queued = @channel.receive?)
-        queued.release if queued.is_a?(Columnar::RecordBatch)
+        queued.release if queued.is_a?(Arrow::RecordBatch)
       end
     end
   end
@@ -213,16 +213,16 @@ class LiveReactiveFlightService
 
   getter session : Session
   getter hub : ResumableLiveHub
-  getter pool : Columnar::MemoryPool
+  getter pool : Arrow::MemoryPool
 
   @mutex = Mutex.new
   @subs = {} of String => ClientSubscription
   @current_table : MemoryTable? = nil
 
-  def initialize(@session : Session, @hub : ResumableLiveHub, @pool : Columnar::MemoryPool)
+  def initialize(@session : Session, @hub : ResumableLiveHub, @pool : Arrow::MemoryPool)
   end
 
-  def update_snapshot_table(schema : Columnar::Schema, rows : Array(EventRecord)) : Nil
+  def update_snapshot_table(schema : Arrow::Schema, rows : Array(EventRecord)) : Nil
     batch = build_event_batch(schema, rows, @pool)
     tbl = @session.register_batches("events", schema, [batch])
     old = @mutex.synchronize do
@@ -255,8 +255,8 @@ class LiveReactiveFlightService
 
   def do_put(
     descriptor : Flight::FlightDescriptor,
-    schema : Columnar::Schema,
-    batches : Array(Columnar::RecordBatch),
+    schema : Arrow::Schema,
+    batches : Array(Arrow::RecordBatch),
   ) : Flight::PutResult
     batches.each(&.release)
     Flight::PutResult.new(Bytes.empty)
@@ -351,16 +351,16 @@ def extract_agg_from_mv(mv : MaterializedView) : Array(AggRow)
   end.sort_by!(&.service)
 end
 
-def extract_agg_from_batches(batches : Array(Columnar::RecordBatch)) : Array(AggRow)
+def extract_agg_from_batches(batches : Array(Arrow::RecordBatch)) : Array(AggRow)
   out = [] of AggRow
   batches.each do |b|
-    svc = b["service"].as(Columnar::Utf8ViewArray)
-    cnt = b["cnt"].as(Columnar::Int64Array)
-    cnt_amt = b["cnt_amt"].as(Columnar::Int64Array)
-    tot = b["total"].as(Columnar::Float64Array)
-    mn = b["min_amt"].as(Columnar::Float64Array)
-    mx = b["max_amt"].as(Columnar::Float64Array)
-    av = b["avg_amt"].as(Columnar::Float64Array)
+    svc = b["service"].as(Arrow::Utf8ViewArray)
+    cnt = b["cnt"].as(Arrow::Int64Array)
+    cnt_amt = b["cnt_amt"].as(Arrow::Int64Array)
+    tot = b["total"].as(Arrow::Float64Array)
+    mn = b["min_amt"].as(Arrow::Float64Array)
+    mx = b["max_amt"].as(Arrow::Float64Array)
+    av = b["avg_amt"].as(Arrow::Float64Array)
     sel = b.selection
     b.row_count.times do |lr|
       r = sel ? sel[lr].to_i32 : lr
@@ -389,13 +389,13 @@ def extract_filter_from_mv(mv : MaterializedView) : Array(FilterRow)
   end.sort_by!(&.id)
 end
 
-def extract_filter_from_batches(batches : Array(Columnar::RecordBatch)) : Array(FilterRow)
+def extract_filter_from_batches(batches : Array(Arrow::RecordBatch)) : Array(FilterRow)
   out = [] of FilterRow
   batches.each do |b|
-    id = b["id"].as(Columnar::Int64Array)
-    svc = b["service"].as(Columnar::Utf8ViewArray)
-    reg = b["region"].as(Columnar::Utf8ViewArray)
-    dbl = b["doubled"].as(Columnar::Float64Array)
+    id = b["id"].as(Arrow::Int64Array)
+    svc = b["service"].as(Arrow::Utf8ViewArray)
+    reg = b["region"].as(Arrow::Utf8ViewArray)
+    dbl = b["doubled"].as(Arrow::Float64Array)
     sel = b.selection
     b.row_count.times do |lr|
       r = sel ? sel[lr].to_i32 : lr
@@ -436,7 +436,7 @@ def drain_mv_until_watermark!(stream : RecordBatchStream, mv : MaterializedView,
   loop do
     msg = stream.next_message
     case msg
-    when Columnar::RecordBatch
+    when Arrow::RecordBatch
       begin
         mv.apply_batch(msg)
       ensure
@@ -456,9 +456,9 @@ end
 
 puts "=== querious-live-flight Reactive Differential Oracle Over gRPC Flight ==="
 
-server_pool = Columnar::MemoryPool.new
-client_pool = Columnar::MemoryPool.new
-oracle_pool = Columnar::MemoryPool.new
+server_pool = Arrow::MemoryPool.new
+client_pool = Arrow::MemoryPool.new
+oracle_pool = Arrow::MemoryPool.new
 ctx = Fiber::ExecutionContext::Parallel.new("live-flight-interop", maximum: 4)
 
 schema = make_event_schema
@@ -579,11 +579,11 @@ begin
         when ViewDeltaKind::RowsAppended
           if b = delta.batch
             base_rid = delta.row_id.not_nil!
-            ids = b["id"].as(Columnar::Int64Array)
-            svcs = b["service"].as(Columnar::Utf8ViewArray)
-            regs = b["region"].as(Columnar::Utf8ViewArray)
-            amts = b["amount"].as(Columnar::Float64Array)
-            tss = b["event_ts_ns"].as(Columnar::Int64Array)
+            ids = b["id"].as(Arrow::Int64Array)
+            svcs = b["service"].as(Arrow::Utf8ViewArray)
+            regs = b["region"].as(Arrow::Utf8ViewArray)
+            amts = b["amount"].as(Arrow::Float64Array)
+            tss = b["event_ts_ns"].as(Arrow::Int64Array)
             b.row_count.times do |i|
               rid = base_rid + i.to_i64
               client_table_rows[rid] = EventRecord.new(

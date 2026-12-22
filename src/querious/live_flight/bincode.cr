@@ -2,7 +2,7 @@ require "./frame"
 
 module Querious
   module LiveFlight
-    # Wire encoding format for `Flight::FlightData#app_metadata` and framing rules.
+    # Wire encoding format for `Arrow::Flight::FlightData#app_metadata` and framing rules.
     enum WireFormat
       Json
       Bincode
@@ -430,71 +430,71 @@ module Querious
         end
       end
 
-      # Synthesizes a `Columnar::Schema` from decoded `ColumnDef` entries (used
+      # Synthesizes a `Arrow::Schema` from decoded `ColumnDef` entries (used
       # when decoding bincode `Schema` frames whose `data_body` is empty).
-      def schema_from_columns(columns : Array(ColumnDef)) : Columnar::Schema
+      def schema_from_columns(columns : Array(ColumnDef)) : Arrow::Schema
         fields = columns.map do |col|
-          Columnar::Field.new(col.name, columnar_data_type(col.data_type), nullable: true)
+          Arrow::Field.new(col.name, columnar_data_type(col.data_type), nullable: true)
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      # Converts a Querious or SeQL type string into a `Columnar::DataType`.
-      def columnar_data_type(type_str : String, depth : Int32 = 0) : Columnar::DataType
+      # Converts a Querious or SeQL type string into a `Arrow::DataType`.
+      def columnar_data_type(type_str : String, depth : Int32 = 0) : Arrow::DataType
         raise Error.new("DataType nesting depth exceeded") if depth > MAX_TYPE_DEPTH
         s = type_str.strip
         lower = s.downcase
 
         if list_inner = extract_wrapped(s, "list")
-          elem = list_inner.empty? ? Columnar::DataType.utf8_view : columnar_data_type(list_inner, depth + 1)
-          return Columnar::DataType.list(elem)
+          elem = list_inner.empty? ? Arrow::DataType.utf8_view : columnar_data_type(list_inner, depth + 1)
+          return Arrow::DataType.list(elem)
         end
 
         if struct_inner = extract_wrapped(s, "struct")
           fields = parse_struct_columns(struct_inner).map do |col|
             {col.name, columnar_data_type(col.data_type, depth + 1)}
           end
-          return Columnar::DataType.struct_type(fields)
+          return Arrow::DataType.struct_type(fields)
         end
 
         if dict_inner = extract_wrapped(s, "dictionary")
           parts = split_top_level_commas(dict_inner)
           if parts.size >= 2
-            return Columnar::DataType.dictionary(
+            return Arrow::DataType.dictionary(
               columnar_data_type(parts[0], depth + 1),
               columnar_data_type(parts[1], depth + 1),
             )
           end
-          return Columnar::DataType.dictionary
+          return Arrow::DataType.dictionary
         end
 
         if lower == "timestamp" || lower.starts_with?("timestamp(")
           unit, tz = parse_timestamp_args(s)
-          return Columnar::DataType.timestamp(unit, tz)
+          return Arrow::DataType.timestamp(unit, tz)
         end
 
         if lower == "duration" || lower.starts_with?("duration(")
           unit = parse_time_unit_arg(s)
-          return Columnar::DataType.duration(unit)
+          return Arrow::DataType.duration(unit)
         end
 
         case lower
-        when "null"                 then Columnar::DataType.null
-        when "boolean", "bool"      then Columnar::DataType.boolean
-        when "int8", "i8"           then Columnar::DataType.int8
-        when "int16", "i16"         then Columnar::DataType.int16
-        when "int32", "i32"         then Columnar::DataType.int32
-        when "int64", "i64"         then Columnar::DataType.int64
-        when "uint8", "u8"          then Columnar::DataType.uint8
-        when "uint16", "u16"        then Columnar::DataType.uint16
-        when "uint32", "u32"        then Columnar::DataType.uint32
-        when "uint64", "u64"        then Columnar::DataType.uint64
-        when "float32", "f32"       then Columnar::DataType.float32
-        when "float64", "f64"       then Columnar::DataType.float64
-        when "binaryview", "binary" then Columnar::DataType.binary_view
-        when "date32"               then Columnar::DataType.date32
+        when "null"                 then Arrow::DataType.null
+        when "boolean", "bool"      then Arrow::DataType.boolean
+        when "int8", "i8"           then Arrow::DataType.int8
+        when "int16", "i16"         then Arrow::DataType.int16
+        when "int32", "i32"         then Arrow::DataType.int32
+        when "int64", "i64"         then Arrow::DataType.int64
+        when "uint8", "u8"          then Arrow::DataType.uint8
+        when "uint16", "u16"        then Arrow::DataType.uint16
+        when "uint32", "u32"        then Arrow::DataType.uint32
+        when "uint64", "u64"        then Arrow::DataType.uint64
+        when "float32", "f32"       then Arrow::DataType.float32
+        when "float64", "f64"       then Arrow::DataType.float64
+        when "binaryview", "binary" then Arrow::DataType.binary_view
+        when "date32"               then Arrow::DataType.date32
         else
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         end
       end
 
@@ -720,29 +720,29 @@ module Querious
         end
       end
 
-      private def parse_time_unit(token : String) : Columnar::TimeUnit
+      private def parse_time_unit(token : String) : Arrow::TimeUnit
         case token.strip.downcase
-        when "second", "s", "sec"         then Columnar::TimeUnit::Second
-        when "millisecond", "ms", "milli" then Columnar::TimeUnit::Millisecond
-        when "microsecond", "us", "micro" then Columnar::TimeUnit::Microsecond
-        when "nanosecond", "ns", "nano"   then Columnar::TimeUnit::Nanosecond
+        when "second", "s", "sec"         then Arrow::TimeUnit::Second
+        when "millisecond", "ms", "milli" then Arrow::TimeUnit::Millisecond
+        when "microsecond", "us", "micro" then Arrow::TimeUnit::Microsecond
+        when "nanosecond", "ns", "nano"   then Arrow::TimeUnit::Nanosecond
         else
-          Columnar::TimeUnit::Nanosecond
+          Arrow::TimeUnit::Nanosecond
         end
       end
 
-      private def parse_time_unit_arg(s : String) : Columnar::TimeUnit
+      private def parse_time_unit_arg(s : String) : Arrow::TimeUnit
         if inner = extract_wrapped(s, "duration")
           parts = split_top_level_commas(inner)
           return parse_time_unit(parts[0]) unless parts.empty?
         end
-        Columnar::TimeUnit::Nanosecond
+        Arrow::TimeUnit::Nanosecond
       end
 
-      private def parse_timestamp_args(s : String) : {Columnar::TimeUnit, String?}
+      private def parse_timestamp_args(s : String) : {Arrow::TimeUnit, String?}
         if inner = extract_wrapped(s, "timestamp")
           parts = split_top_level_commas(inner)
-          unit = parts.empty? ? Columnar::TimeUnit::Nanosecond : parse_time_unit(parts[0])
+          unit = parts.empty? ? Arrow::TimeUnit::Nanosecond : parse_time_unit(parts[0])
           tz = if parts.size >= 2
                  raw = parts[1].strip
                  raw = raw[1...-1] if raw.size >= 2 && raw.starts_with?('"') && raw.ends_with?('"')
@@ -750,7 +750,7 @@ module Querious
                end
           return {unit, tz}
         end
-        {Columnar::TimeUnit::Nanosecond, nil}
+        {Arrow::TimeUnit::Nanosecond, nil}
       end
 
       private class Reader

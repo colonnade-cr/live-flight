@@ -1,6 +1,6 @@
 require "json"
-require "querious-flight-sql"
-require "querious-arrow-ipc"
+require "arrow-flight"
+require "arrow-ipc"
 
 module Querious
   module LiveFlight
@@ -43,7 +43,7 @@ module Querious
       )
       end
 
-      def self.from_schema(schema : Columnar::Schema, role : String = "data") : Array(ColumnDef)
+      def self.from_schema(schema : Arrow::Schema, role : String = "data") : Array(ColumnDef)
         schema.fields.map do |field|
           new(field.name, field.data_type.to_s, role)
         end
@@ -70,7 +70,7 @@ module Querious
       end
     end
 
-    # JSON-serializable frame envelope stored in `Flight::FlightData#app_metadata`.
+    # JSON-serializable frame envelope stored in `Arrow::Flight::FlightData#app_metadata`.
     struct FrameMetadata
       include JSON::Serializable
 
@@ -144,15 +144,15 @@ module Querious
     # when done consuming a frame; `#release` is thread-safe and idempotent.
     class LiveFrame
       getter metadata : FrameMetadata
-      getter schema : Columnar::Schema?
-      getter batch : Columnar::RecordBatch?
+      getter schema : Arrow::Schema?
+      getter batch : Arrow::RecordBatch?
 
       @released = Atomic(Bool).new(false)
 
       def initialize(
         @metadata : FrameMetadata,
-        @schema : Columnar::Schema? = nil,
-        @batch : Columnar::RecordBatch? = nil,
+        @schema : Arrow::Schema? = nil,
+        @batch : Arrow::RecordBatch? = nil,
       )
       end
 
@@ -186,7 +186,7 @@ module Querious
 
       # Convenience constructors for each `FrameKind`.
       def self.schema(
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         shape : ResponseShape = ResponseShape::Table,
         table : String? = nil,
         columns : Array(ColumnDef)? = nil,
@@ -205,7 +205,7 @@ module Querious
       end
 
       def self.data(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         table : String? = nil,
         start_row_id : Int64? = nil,
         watermark_ns : Int64? = nil,
@@ -222,7 +222,7 @@ module Querious
       end
 
       def self.append(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         table : String? = nil,
         start_row_id : Int64? = nil,
         watermark_ns : Int64? = nil,
@@ -239,7 +239,7 @@ module Querious
       end
 
       def self.update(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         row_id : Int64? = nil,
         table : String? = nil,
         watermark_ns : Int64? = nil,
@@ -272,7 +272,7 @@ module Querious
       end
 
       def self.replace(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         table : String? = nil,
         watermark_ns : Int64? = nil,
         seq_id : UInt64? = nil,
@@ -350,10 +350,10 @@ module Querious
       #   `Heartbeat`/`Complete`/`Warning` and Arrow IPC Stream bytes (Schema +
       #   RecordBatch + EOS) for `Data`/`Append`/`Update`/`Replace`.
       def to_flight_data(
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         wire_format : WireFormat = WireFormat::Json,
         primary_table : String? = nil,
-      ) : Flight::FlightData
+      ) : Arrow::Flight::FlightData
         raise Error.new("Cannot encode a released LiveFrame") if @released.get
 
         if wire_format.bincode?
@@ -376,7 +376,7 @@ module Querious
                    if b = @batch
                      target_schema = @schema || b.schema
                      io = IO::Memory.new
-                     writer = ArrowIpc::StreamWriter.new(io, target_schema, pool)
+                     writer = Arrow::IPC::StreamWriter.new(io, target_schema, pool)
                      writer.write_schema(target_schema)
                      writer.write_batch(b, pool)
                      writer.finish
@@ -388,7 +388,7 @@ module Querious
                    Bytes.empty
                  end
 
-          return Flight::FlightData.new(
+          return Arrow::Flight::FlightData.new(
             data_header: Bytes.empty,
             app_metadata: meta_bytes,
             data_body: body,
@@ -399,14 +399,14 @@ module Querious
         body = if b = @batch
                  target_schema = @schema || b.schema
                  io = IO::Memory.new
-                 writer = ArrowIpc::StreamWriter.new(io, target_schema, pool)
+                 writer = Arrow::IPC::StreamWriter.new(io, target_schema, pool)
                  writer.write_schema(target_schema)
                  writer.write_batch(b, pool)
                  writer.finish
                  io.to_slice
                elsif s = @schema
                  io = IO::Memory.new
-                 writer = ArrowIpc::StreamWriter.new(io, s, pool)
+                 writer = Arrow::IPC::StreamWriter.new(io, s, pool)
                  writer.write_schema(s)
                  writer.finish
                  io.to_slice
@@ -414,21 +414,21 @@ module Querious
                  Bytes.empty
                end
 
-        Flight::FlightData.new(
+        Arrow::Flight::FlightData.new(
           app_metadata: meta_bytes,
           data_body: body,
         )
       end
 
-      # Decodes a `LiveFrame` from a `Flight::FlightData` message, allocating any
+      # Decodes a `LiveFrame` from a `Arrow::Flight::FlightData` message, allocating any
       # `RecordBatch` buffers from `pool`.
       #
       # Automatically detects wire format from `fd.app_metadata`:
       # - Starts with `'{'` (`0x7B`) -> JSON `FrameMetadata`
       # - Otherwise -> Rust `bincode` v1 `SeqlMetadata` via `BincodeCodec.decode`
       def self.from_flight_data(
-        fd : Flight::FlightData,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        fd : Arrow::Flight::FlightData,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : LiveFrame
         if fd.app_metadata.empty?
           raise Error.new("FlightData missing app_metadata for LiveFrame")
@@ -448,7 +448,7 @@ module Querious
           return new(metadata)
         end
 
-        schema, batches = ArrowIpc::StreamReader.decode_stream(fd.data_body, pool)
+        schema, batches = Arrow::IPC::StreamReader.decode_stream(fd.data_body, pool)
         if batches.empty?
           new(metadata, schema: schema, batch: nil)
         elsif batches.size == 1
@@ -460,7 +460,7 @@ module Querious
       end
     end
 
-    # Stateful schema-once streaming encoder for `LiveFrame` -> `Flight::FlightData`.
+    # Stateful schema-once streaming encoder for `LiveFrame` -> `Arrow::Flight::FlightData`.
     #
     # Emits the Arrow IPC `Schema` FlatBuffer once per table (or whenever a
     # table's schema changes), and encodes subsequent `Data`/`Append`/`Update`/
@@ -469,7 +469,7 @@ module Querious
     # live streams while remaining compatible with both `WireFormat::Json` and
     # `WireFormat::Bincode`.
     class LiveStreamEncoder
-      @sent_schemas = {} of String? => Columnar::Schema
+      @sent_schemas = {} of String? => Arrow::Schema
 
       def initialize
       end
@@ -484,10 +484,10 @@ module Querious
 
       def encode(
         frame : LiveFrame,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         wire_format : WireFormat = WireFormat::Json,
         primary_table : String? = nil,
-      ) : Flight::FlightData
+      ) : Arrow::Flight::FlightData
         raise Error.new("Cannot encode a released LiveFrame") if frame.released?
 
         key = (wire_format.bincode? && primary_table && frame.table == primary_table) ? nil : frame.table
@@ -509,8 +509,8 @@ module Querious
                            frame.metadata.to_json_bytes
                          end
             io = IO::Memory.new
-            ArrowIpc::WireCodec.write_record_batch(io, b, pool)
-            return Flight::FlightData.new(
+            Arrow::IPC::WireCodec.write_record_batch(io, b, pool)
+            return Arrow::Flight::FlightData.new(
               data_header: Bytes.empty,
               app_metadata: meta_bytes,
               data_body: io.to_slice,
@@ -528,7 +528,7 @@ module Querious
     # Stateful schema-once streaming decoder pairing with `LiveStreamEncoder`
     # (and also accepting self-contained full-stream `FlightData` frames).
     class LiveStreamDecoder
-      @known_schemas = {} of String? => Columnar::Schema
+      @known_schemas = {} of String? => Arrow::Schema
 
       def initialize
       end
@@ -537,13 +537,13 @@ module Querious
         @known_schemas.clear
       end
 
-      def known_schema(table : String? = nil) : Columnar::Schema?
+      def known_schema(table : String? = nil) : Arrow::Schema?
         @known_schemas[table]?
       end
 
       def decode(
-        fd : Flight::FlightData,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        fd : Arrow::Flight::FlightData,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : LiveFrame
         if fd.app_metadata.empty?
           raise Error.new("FlightData missing app_metadata for LiveFrame")
@@ -566,35 +566,35 @@ module Querious
         end
 
         io = IO::Memory.new(fd.data_body, writable: false)
-        first = ArrowIpc::WireCodec.read_encapsulated_message(io)
+        first = Arrow::IPC::WireCodec.read_encapsulated_message(io)
         return LiveFrame.new(metadata) unless first
 
         msg_table, body = first
         header_type = msg_table.get_u8(1, 0_u8)
 
         case header_type
-        when ArrowIpc::MESSAGE_HEADER_SCHEMA
+        when Arrow::IPC::MESSAGE_HEADER_SCHEMA
           schema_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC Schema message missing header table")
-          schema = ArrowIpc::MetadataCodec.parse_schema(schema_tbl)
+          schema = Arrow::IPC::MetadataCodec.parse_schema(schema_tbl)
           @known_schemas[metadata.table] = schema
 
           # Read optional following RecordBatch message
-          if second = ArrowIpc::WireCodec.read_encapsulated_message(io)
+          if second = Arrow::IPC::WireCodec.read_encapsulated_message(io)
             rb_msg, rb_body = second
             rb_type = rb_msg.get_u8(1, 0_u8)
-            if rb_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+            if rb_type == Arrow::IPC::MESSAGE_HEADER_RECORD_BATCH
               rb_tbl = rb_msg.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
-              batch = ArrowIpc::WireCodec.decode_record_batch(rb_tbl, rb_body, schema, pool)
+              batch = Arrow::IPC::WireCodec.decode_record_batch(rb_tbl, rb_body, schema, pool)
               return LiveFrame.new(metadata, schema: schema, batch: batch)
             end
           end
 
           LiveFrame.new(metadata, schema: schema, batch: nil)
-        when ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+        when Arrow::IPC::MESSAGE_HEADER_RECORD_BATCH
           schema = @known_schemas[metadata.table]? ||
                    raise Error.new("Received schema-omitted LiveFrame for table #{metadata.table.inspect} before Schema frame")
           rb_tbl = msg_table.get_table(2) || raise Error.new("Arrow IPC RecordBatch message missing header table")
-          batch = ArrowIpc::WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
+          batch = Arrow::IPC::WireCodec.decode_record_batch(rb_tbl, body, schema, pool)
           LiveFrame.new(metadata, schema: schema, batch: batch)
         else
           raise Error.new("Unexpected Arrow IPC message header_type=#{header_type} in LiveFrame")

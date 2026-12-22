@@ -1,3 +1,5 @@
+require "sync"
+require "wait_group"
 require "./frame"
 
 module Querious
@@ -6,7 +8,7 @@ module Querious
     # and `LiveStream` so a non-blocking publisher (e.g. `ResumableLiveHub`) can
     # flag a lagged subscriber without stalling on a full channel.
     class PendingWarningSlot
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @warning_code : String? = nil
       @warning_message : String? = nil
 
@@ -399,22 +401,22 @@ module Querious
 
         out_sender, out_stream = LiveStream.pipe(capacity, out_cancel, on_close: on_close)
 
-        schema_mutex = Mutex.new
+        schema_mutex = Sync::Mutex.new
         seen_schemas = Set(String?).new
 
-        stats_mutex = Mutex.new
+        stats_mutex = Sync::Mutex.new
         total_rows = 0_i64
         total_warnings = 0_i64
         total_rows_scanned = 0_i64
         total_bytes_read = 0_i64
         max_exec_us = 0_i64
 
-        wm_mutex = Mutex.new
+        wm_mutex = Sync::Mutex.new
         leg_watermarks = Array(Int64?).new(legs.size, nil)
         leg_active = Array(Bool).new(legs.size, true)
         last_emitted_wm : Int64? = nil
 
-        leg_done = Channel(Nil).new(legs.size)
+        leg_wg = WaitGroup.new(legs.size)
 
         legs.each_with_index do |leg, leg_idx|
           spawn do
@@ -547,14 +549,14 @@ module Querious
               if (awm = advanced_wm) && !out_cancel.cancelled?
                 out_sender.send(LiveFrame.heartbeat(awm))
               end
-              leg_done.send(nil)
+              leg_wg.done
             end
           end
         end
 
         spawn do
           begin
-            legs.size.times { leg_done.receive }
+            leg_wg.wait
             if !live && !out_cancel.cancelled?
               combined = stats_mutex.synchronize do
                 QueryStats.new(
@@ -591,7 +593,7 @@ module Querious
     class LiveReplayBuffer
       getter capacity : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @ring : Deque(LiveFrame)
       @latest_schemas = {} of String? => LiveFrame
       @next_seq : UInt64 = 1_u64
@@ -604,20 +606,20 @@ module Querious
       end
 
       def size : Int32
-        @mutex.synchronize { @ring.size }
+        @mutex.read { @ring.size }
       end
 
       def latest_seq_id : UInt64
-        @mutex.synchronize { @next_seq > 1_u64 ? @next_seq - 1_u64 : 0_u64 }
+        @mutex.read { @next_seq > 1_u64 ? @next_seq - 1_u64 : 0_u64 }
       end
 
       def oldest_seq_id : UInt64?
-        @mutex.synchronize { @ring.first?.try(&.seq_id) }
+        @mutex.read { @ring.first?.try(&.seq_id) }
       end
 
       # Returns retained copies of the latest cached `Schema` frame per table.
       def latest_schemas : Array(LiveFrame)
-        @mutex.synchronize do
+        @mutex.read do
           result = [] of LiveFrame
           begin
             @latest_schemas.each_value { |sf| result << sf.retain }
@@ -636,7 +638,7 @@ module Querious
         raise Error.new("LiveReplayBuffer is closed") if @closed.get
         evicted : LiveFrame? = nil
         replaced_schema : LiveFrame? = nil
-        assigned = @mutex.synchronize do
+        assigned = @mutex.write do
           seq = @next_seq
           @next_seq += 1_u64
           frame.assign_seq_id(seq)
@@ -672,7 +674,7 @@ module Querious
         resume_from_seq : UInt64,
         include_schemas : Bool = true,
       ) : {Array(LiveFrame), Bool, Array(LiveFrame)}
-        @mutex.synchronize do
+        @mutex.read do
           oldest = @ring.first?.try(&.seq_id)
           gap = if oldest
                   @evicted_count > 0_u64 && resume_from_seq < oldest && (oldest - resume_from_seq) > 1_u64
@@ -782,7 +784,7 @@ module Querious
       end
 
       def clear : Nil
-        frames, schemas = @mutex.synchronize do
+        frames, schemas = @mutex.write do
           list = @ring.to_a
           @ring.clear
           slist = @latest_schemas.values
@@ -805,7 +807,7 @@ module Querious
     class ResumableLiveHub
       getter replay_buffer : LiveReplayBuffer
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @subscribers = {} of UInt64 => LiveStreamSender
       @next_sub_id = Atomic(UInt64).new(0_u64)
       @dropped_frames = Atomic(UInt64).new(0_u64)
@@ -832,7 +834,7 @@ module Querious
         end
 
         seq = @replay_buffer.append(frame)
-        subs = @mutex.synchronize { @subscribers.to_a }
+        subs = @mutex.read { @subscribers.to_a }
         dead_ids = [] of UInt64
 
         begin
@@ -856,7 +858,7 @@ module Querious
         end
 
         unless dead_ids.empty?
-          @mutex.synchronize do
+          @mutex.write do
             dead_ids.each { |id| @subscribers.delete(id) }
           end
         end
@@ -872,11 +874,11 @@ module Querious
         sub_id = @next_sub_id.add(1_u64) + 1_u64
         live_cancel = CancellationToken.new
         live_sender, live_stream = LiveStream.pipe(capacity, live_cancel, on_close: -> {
-          @mutex.synchronize { @subscribers.delete(sub_id) }
+          @mutex.write { @subscribers.delete(sub_id) }
           nil
         })
 
-        @mutex.synchronize do
+        @mutex.write do
           if @closed.get
             live_sender.finish
           else
@@ -893,7 +895,7 @@ module Querious
 
       def close : Nil
         return if @closed.swap(true)
-        subs = @mutex.synchronize do
+        subs = @mutex.write do
           list = @subscribers.values
           @subscribers.clear
           list

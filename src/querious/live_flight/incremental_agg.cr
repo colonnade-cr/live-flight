@@ -1,3 +1,4 @@
+require "sync"
 require "./stream"
 
 module Querious
@@ -17,25 +18,25 @@ module Querious
       getter func : LiveAggFunc
       getter input_column : String?
       getter alias_name : String
-      getter output_type : Columnar::DataType?
+      getter output_type : Arrow::DataType?
       getter snapshot_count_column : String?
 
       def initialize(
         @func : LiveAggFunc,
         @input_column : String? = nil,
         alias_name : String? = nil,
-        @output_type : Columnar::DataType? = nil,
+        @output_type : Arrow::DataType? = nil,
         @snapshot_count_column : String? = nil,
       )
         @alias_name = alias_name || default_alias
       end
 
       def self.count_all(alias_name : String = "count") : LiveAggSpec
-        new(LiveAggFunc::CountAll, nil, alias_name, Columnar::DataType.int64)
+        new(LiveAggFunc::CountAll, nil, alias_name, Arrow::DataType.int64)
       end
 
       def self.count(column : String, alias_name : String? = nil) : LiveAggSpec
-        new(LiveAggFunc::Count, column, alias_name || "count(#{column})", Columnar::DataType.int64)
+        new(LiveAggFunc::Count, column, alias_name || "count(#{column})", Arrow::DataType.int64)
       end
 
       def self.sum(column : String, alias_name : String? = nil) : LiveAggSpec
@@ -59,35 +60,35 @@ module Querious
           LiveAggFunc::Avg,
           column,
           alias_name || "avg(#{column})",
-          Columnar::DataType.float64,
+          Arrow::DataType.float64,
           snapshot_count_column: snapshot_count_column,
         )
       end
 
-      def resolved_output_type(input_schema : Columnar::Schema) : Columnar::DataType
+      def resolved_output_type(input_schema : Arrow::Schema) : Arrow::DataType
         if ot = @output_type
           return ot
         end
         case @func
         when LiveAggFunc::CountAll, LiveAggFunc::Count
-          Columnar::DataType.int64
+          Arrow::DataType.int64
         when LiveAggFunc::Avg
-          Columnar::DataType.float64
+          Arrow::DataType.float64
         when LiveAggFunc::Sum
           col_name = @input_column || raise ArgumentError.new("SUM requires input_column")
           dt = input_schema.field(col_name).data_type
           if dt.float?
-            Columnar::DataType.float64
+            Arrow::DataType.float64
           elsif dt.kind.uint8? || dt.kind.uint16? || dt.kind.uint32? || dt.kind.uint64?
-            Columnar::DataType.uint64
+            Arrow::DataType.uint64
           else
-            Columnar::DataType.int64
+            Arrow::DataType.int64
           end
         when LiveAggFunc::Min, LiveAggFunc::Max
           col_name = @input_column || raise ArgumentError.new("#{@func} requires input_column")
           input_schema.field(col_name).data_type
         else
-          Columnar::DataType.float64
+          Arrow::DataType.float64
         end
       end
 
@@ -209,20 +210,20 @@ module Querious
         end
       end
 
-      getter input_schema : Columnar::Schema
+      getter input_schema : Arrow::Schema
       getter group_columns : Array(String)
       getter agg_specs : Array(LiveAggSpec)
-      getter output_schema : Columnar::Schema
+      getter output_schema : Arrow::Schema
       getter debounce_interval : Time::Span
-      getter pool : Columnar::MemoryPool
+      getter pool : Arrow::MemoryPool
       getter max_groups : Int32?
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @groups = {} of Array(KeyScalar) => GroupState
       @tracked_rows = {} of Int64 => TrackedRow
       @group_col_indices : Array(Int32)
       @agg_col_indices : Array(Int32?)
-      @agg_out_types : Array(Columnar::DataType)
+      @agg_out_types : Array(Arrow::DataType)
       @snapshot_runs = Atomic(Int64).new(0_i64)
       @deltas_folded = Atomic(Int64).new(0_i64)
       @delta_batches_folded = Atomic(Int64).new(0_i64)
@@ -230,11 +231,11 @@ module Querious
       @groups_evicted = Atomic(Int64).new(0_i64)
 
       def initialize(
-        @input_schema : Columnar::Schema,
+        @input_schema : Arrow::Schema,
         @group_columns : Array(String),
         @agg_specs : Array(LiveAggSpec),
         @debounce_interval : Time::Span = 100.milliseconds,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @max_groups : Int32? = nil,
       )
         if mg = @max_groups
@@ -251,15 +252,15 @@ module Querious
         end
         @agg_out_types = @agg_specs.map(&.resolved_output_type(@input_schema))
 
-        out_fields = [] of Columnar::Field
+        out_fields = [] of Arrow::Field
         @group_col_indices.each do |idx|
           out_fields << @input_schema[idx]
         end
         @agg_specs.each_with_index do |spec, i|
           nullable = !(spec.func.count_all? || spec.func.count?)
-          out_fields << Columnar::Field.new(spec.alias_name, @agg_out_types[i], nullable: nullable)
+          out_fields << Arrow::Field.new(spec.alias_name, @agg_out_types[i], nullable: nullable)
         end
-        @output_schema = Columnar::Schema.new(out_fields)
+        @output_schema = Arrow::Schema.new(out_fields)
       end
 
       def snapshot_runs : Int64
@@ -306,7 +307,7 @@ module Querious
       #
       # Does NOT release the caller's batches.
       def seed_from_snapshot(
-        batches : Enumerable(Columnar::RecordBatch),
+        batches : Enumerable(Arrow::RecordBatch),
         count_column : String? = nil,
       ) : Int64
         @snapshot_runs.add(1_i64)
@@ -397,7 +398,7 @@ module Querious
       #
       # `partial_batches` must follow `group_columns` followed by state columns
       # in `agg_specs` order (1 column for COUNT/SUM/MIN/MAX; 2 columns [sum, count] for AVG).
-      def seed_from_partial_snapshot(partial_batches : Enumerable(Columnar::RecordBatch)) : Int64
+      def seed_from_partial_snapshot(partial_batches : Enumerable(Arrow::RecordBatch)) : Int64
         @snapshot_runs.add(1_i64)
         seeded_groups = 0_i64
 
@@ -480,7 +481,7 @@ module Querious
       # so subsequent `Update` / `Expire` frames can retract it cleanly.
       # Does NOT release `delta_batch`.
       def fold_batch(
-        delta_batch : Columnar::RecordBatch,
+        delta_batch : Arrow::RecordBatch,
         start_row_id : Int64? = nil,
       ) : Int64
         rc = delta_batch.row_count
@@ -514,7 +515,7 @@ module Querious
       # Retracts every row in `delta_batch` (matching `input_schema`) from its
       # group's aggregate state, removing groups whose row count reaches zero.
       # Does NOT release `delta_batch`.
-      def retract_batch(delta_batch : Columnar::RecordBatch) : Int64
+      def retract_batch(delta_batch : Arrow::RecordBatch) : Int64
         rc = delta_batch.row_count
         return 0_i64 if rc <= 0
 
@@ -557,14 +558,14 @@ module Querious
       # Applies a `FrameKind::Update` frame: retracts previously tracked row(s)
       # starting at `row_id` (if present) and folds the updated row(s) in `batch`.
       # Does NOT release `batch`.
-      def apply_update(row_id : Int64?, batch : Columnar::RecordBatch) : Int64
+      def apply_update(row_id : Int64?, batch : Arrow::RecordBatch) : Int64
         fold_batch(batch, start_row_id: row_id)
       end
 
       # Materializes the current per-group aggregate state into an off-GC
       # `RecordBatch` with `output_schema` in $O(\text{groups})$.
       # Caller owns the returned `RecordBatch` and must `#release` it.
-      def snapshot_batch(pool : Columnar::MemoryPool = @pool) : Columnar::RecordBatch
+      def snapshot_batch(pool : Arrow::MemoryPool = @pool) : Arrow::RecordBatch
         @mutex.synchronize do
           states = if @groups.empty? && @group_columns.empty?
                      # Global 0-key aggregate emits 1 row even when empty (COUNT=0, SUM/AVG/MIN/MAX=NULL)
@@ -574,7 +575,7 @@ module Querious
                    end
 
           row_count = states.size
-          cols = Array(Columnar::ColumnArray).new(@output_schema.size)
+          cols = Array(Arrow::ColumnArray).new(@output_schema.size)
           begin
             # 1. Group key columns
             @group_col_indices.each_with_index do |src_idx, g_idx|
@@ -587,7 +588,7 @@ module Querious
               cols << build_agg_column(states, spec, a_idx, @agg_out_types[a_idx], pool)
             end
 
-            Columnar::RecordBatch.new(@output_schema, cols, row_count)
+            Arrow::RecordBatch.new(@output_schema, cols, row_count)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -601,8 +602,8 @@ module Querious
       # and emitting debounced `FrameKind::Replace` frames on `debounce_interval`.
       def run(
         delta_stream : LiveStream,
-        snapshot_batches : Array(Columnar::RecordBatch)? = nil,
-        snapshot_provider : Proc(Array(Columnar::RecordBatch))? = nil,
+        snapshot_batches : Array(Arrow::RecordBatch)? = nil,
+        snapshot_provider : Proc(Array(Arrow::RecordBatch))? = nil,
         snapshot_count_column : String? = nil,
         partial_snapshot : Bool = false,
         table : String? = nil,
@@ -620,7 +621,7 @@ module Querious
             next unless sender.send(LiveFrame.schema(@output_schema, shape: shape, table: table))
 
             # 1. Execute single initial pushed-down snapshot query (ONCE, never re-queried!)
-            init_batches : Array(Columnar::RecordBatch)? = nil
+            init_batches : Array(Arrow::RecordBatch)? = nil
             owns_init = false
             if sb = snapshot_batches
               init_batches = sb
@@ -815,7 +816,7 @@ module Querious
         end
       end
 
-      private def extract_row_agg_values(batch : Columnar::RecordBatch, r : Int32) : Array(AggVal)
+      private def extract_row_agg_values(batch : Arrow::RecordBatch, r : Int32) : Array(AggVal)
         Array(AggVal).new(@agg_specs.size) do |a_idx|
           spec = @agg_specs[a_idx]
           case spec.func
@@ -951,7 +952,7 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def unsigned_kind?(dt : Columnar::DataType) : Bool
+      private def unsigned_kind?(dt : Arrow::DataType) : Bool
         dt.kind.uint8? || dt.kind.uint16? || dt.kind.uint32? || dt.kind.uint64?
       end
 
@@ -967,7 +968,7 @@ module Querious
       end
 
       private def extract_key(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         indices : Array(Int32),
         r : Int32,
       ) : Array(KeyScalar)
@@ -982,96 +983,96 @@ module Querious
         end
       end
 
-      private def read_key_scalar(col : Columnar::ColumnArray, r : Int32) : KeyScalar
-        if col.is_a?(Columnar::ConstantArray)
+      private def read_key_scalar(col : Arrow::ColumnArray, r : Int32) : KeyScalar
+        if col.is_a?(Arrow::ConstantArray)
           return read_key_scalar(col.value, 0)
         end
         case col
-        when Columnar::Int64Array    then col.raw_value(r)
-        when Columnar::Int32Array    then col.raw_value(r)
-        when Columnar::Int16Array    then col.raw_value(r)
-        when Columnar::Int8Array     then col.raw_value(r)
-        when Columnar::UInt64Array   then col.raw_value(r)
-        when Columnar::UInt32Array   then col.raw_value(r)
-        when Columnar::UInt16Array   then col.raw_value(r)
-        when Columnar::UInt8Array    then col.raw_value(r)
-        when Columnar::Float64Array  then CanonicalFloat64.new(col.raw_value(r))
-        when Columnar::Float32Array  then CanonicalFloat32.new(col.raw_value(r))
-        when Columnar::Utf8ViewArray then String.new(col.raw_bytes(r))
-        when Columnar::BooleanArray  then col.raw_value(r)
+        when Arrow::Int64Array    then col.raw_value(r)
+        when Arrow::Int32Array    then col.raw_value(r)
+        when Arrow::Int16Array    then col.raw_value(r)
+        when Arrow::Int8Array     then col.raw_value(r)
+        when Arrow::UInt64Array   then col.raw_value(r)
+        when Arrow::UInt32Array   then col.raw_value(r)
+        when Arrow::UInt16Array   then col.raw_value(r)
+        when Arrow::UInt8Array    then col.raw_value(r)
+        when Arrow::Float64Array  then CanonicalFloat64.new(col.raw_value(r))
+        when Arrow::Float32Array  then CanonicalFloat32.new(col.raw_value(r))
+        when Arrow::Utf8ViewArray then String.new(col.raw_bytes(r))
+        when Arrow::BooleanArray  then col.raw_value(r)
         else
           raise UnsupportedError.new("IncrementalLiveAggregator unsupported group key column #{col.class}")
         end
       end
 
-      private def read_i64(col : Columnar::ColumnArray, r : Int32) : Int64
-        if col.is_a?(Columnar::ConstantArray)
+      private def read_i64(col : Arrow::ColumnArray, r : Int32) : Int64
+        if col.is_a?(Arrow::ConstantArray)
           return read_i64(col.value, 0)
         end
         case col
-        when Columnar::Int64Array   then col.raw_value(r)
-        when Columnar::Int32Array   then col.raw_value(r).to_i64
-        when Columnar::Int16Array   then col.raw_value(r).to_i64
-        when Columnar::Int8Array    then col.raw_value(r).to_i64
-        when Columnar::UInt64Array  then col.raw_value(r).to_i64
-        when Columnar::UInt32Array  then col.raw_value(r).to_i64
-        when Columnar::UInt16Array  then col.raw_value(r).to_i64
-        when Columnar::UInt8Array   then col.raw_value(r).to_i64
-        when Columnar::Float64Array then col.raw_value(r).to_i64
-        when Columnar::Float32Array then col.raw_value(r).to_i64
+        when Arrow::Int64Array   then col.raw_value(r)
+        when Arrow::Int32Array   then col.raw_value(r).to_i64
+        when Arrow::Int16Array   then col.raw_value(r).to_i64
+        when Arrow::Int8Array    then col.raw_value(r).to_i64
+        when Arrow::UInt64Array  then col.raw_value(r).to_i64
+        when Arrow::UInt32Array  then col.raw_value(r).to_i64
+        when Arrow::UInt16Array  then col.raw_value(r).to_i64
+        when Arrow::UInt8Array   then col.raw_value(r).to_i64
+        when Arrow::Float64Array then col.raw_value(r).to_i64
+        when Arrow::Float32Array then col.raw_value(r).to_i64
         else
           raise UnsupportedError.new("IncrementalLiveAggregator cannot read Int64 from #{col.class}")
         end
       end
 
-      private def read_u64(col : Columnar::ColumnArray, r : Int32) : UInt64
-        if col.is_a?(Columnar::ConstantArray)
+      private def read_u64(col : Arrow::ColumnArray, r : Int32) : UInt64
+        if col.is_a?(Arrow::ConstantArray)
           return read_u64(col.value, 0)
         end
         case col
-        when Columnar::UInt64Array  then col.raw_value(r)
-        when Columnar::UInt32Array  then col.raw_value(r).to_u64
-        when Columnar::UInt16Array  then col.raw_value(r).to_u64
-        when Columnar::UInt8Array   then col.raw_value(r).to_u64
-        when Columnar::Int64Array   then col.raw_value(r).to_u64
-        when Columnar::Int32Array   then col.raw_value(r).to_u64
-        when Columnar::Int16Array   then col.raw_value(r).to_u64
-        when Columnar::Int8Array    then col.raw_value(r).to_u64
-        when Columnar::Float64Array then col.raw_value(r).to_u64
-        when Columnar::Float32Array then col.raw_value(r).to_u64
+        when Arrow::UInt64Array  then col.raw_value(r)
+        when Arrow::UInt32Array  then col.raw_value(r).to_u64
+        when Arrow::UInt16Array  then col.raw_value(r).to_u64
+        when Arrow::UInt8Array   then col.raw_value(r).to_u64
+        when Arrow::Int64Array   then col.raw_value(r).to_u64
+        when Arrow::Int32Array   then col.raw_value(r).to_u64
+        when Arrow::Int16Array   then col.raw_value(r).to_u64
+        when Arrow::Int8Array    then col.raw_value(r).to_u64
+        when Arrow::Float64Array then col.raw_value(r).to_u64
+        when Arrow::Float32Array then col.raw_value(r).to_u64
         else
           raise UnsupportedError.new("IncrementalLiveAggregator cannot read UInt64 from #{col.class}")
         end
       end
 
-      private def read_f64(col : Columnar::ColumnArray, r : Int32) : Float64
-        if col.is_a?(Columnar::ConstantArray)
+      private def read_f64(col : Arrow::ColumnArray, r : Int32) : Float64
+        if col.is_a?(Arrow::ConstantArray)
           return read_f64(col.value, 0)
         end
         case col
-        when Columnar::Float64Array then col.raw_value(r)
-        when Columnar::Float32Array then col.raw_value(r).to_f64
-        when Columnar::Int64Array   then col.raw_value(r).to_f64
-        when Columnar::Int32Array   then col.raw_value(r).to_f64
-        when Columnar::Int16Array   then col.raw_value(r).to_f64
-        when Columnar::Int8Array    then col.raw_value(r).to_f64
-        when Columnar::UInt64Array  then col.raw_value(r).to_f64
-        when Columnar::UInt32Array  then col.raw_value(r).to_f64
-        when Columnar::UInt16Array  then col.raw_value(r).to_f64
-        when Columnar::UInt8Array   then col.raw_value(r).to_f64
+        when Arrow::Float64Array then col.raw_value(r)
+        when Arrow::Float32Array then col.raw_value(r).to_f64
+        when Arrow::Int64Array   then col.raw_value(r).to_f64
+        when Arrow::Int32Array   then col.raw_value(r).to_f64
+        when Arrow::Int16Array   then col.raw_value(r).to_f64
+        when Arrow::Int8Array    then col.raw_value(r).to_f64
+        when Arrow::UInt64Array  then col.raw_value(r).to_f64
+        when Arrow::UInt32Array  then col.raw_value(r).to_f64
+        when Arrow::UInt16Array  then col.raw_value(r).to_f64
+        when Arrow::UInt8Array   then col.raw_value(r).to_f64
         else
           raise UnsupportedError.new("IncrementalLiveAggregator cannot read Float64 from #{col.class}")
         end
       end
 
-      private def read_str(col : Columnar::ColumnArray, r : Int32) : String
-        if col.is_a?(Columnar::ConstantArray)
+      private def read_str(col : Arrow::ColumnArray, r : Int32) : String
+        if col.is_a?(Arrow::ConstantArray)
           return read_str(col.value, 0)
         end
-        String.new(col.as(Columnar::Utf8ViewArray).raw_bytes(r))
+        String.new(col.as(Arrow::Utf8ViewArray).raw_bytes(r))
       end
 
-      private def fold_min(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
+      private def fold_min(cell : AggCell, col : Arrow::ColumnArray, r : Int32, dt : Arrow::DataType) : Nil
         val : AggVal = if dt.kind.utf8_view?
           read_str(col, r)
         elsif dt.float?
@@ -1084,7 +1085,7 @@ module Querious
         fold_min_val(cell, val, dt)
       end
 
-      private def fold_max(cell : AggCell, col : Columnar::ColumnArray, r : Int32, dt : Columnar::DataType) : Nil
+      private def fold_max(cell : AggCell, col : Arrow::ColumnArray, r : Int32, dt : Arrow::DataType) : Nil
         val : AggVal = if dt.kind.utf8_view?
           read_str(col, r)
         elsif dt.float?
@@ -1097,7 +1098,7 @@ module Querious
         fold_max_val(cell, val, dt)
       end
 
-      private def fold_min_val(cell : AggCell, val : AggVal, dt : Columnar::DataType) : Nil
+      private def fold_min_val(cell : AggCell, val : AggVal, dt : Arrow::DataType) : Nil
         if dt.kind.utf8_view?
           s = val.as(String)
           bag = cell.bag_str ||= {} of String => Int64
@@ -1134,7 +1135,7 @@ module Querious
         end
       end
 
-      private def fold_max_val(cell : AggCell, val : AggVal, dt : Columnar::DataType) : Nil
+      private def fold_max_val(cell : AggCell, val : AggVal, dt : Arrow::DataType) : Nil
         if dt.kind.utf8_view?
           s = val.as(String)
           bag = cell.bag_str ||= {} of String => Int64
@@ -1171,7 +1172,7 @@ module Querious
         end
       end
 
-      private def retract_minmax_val(cell : AggCell, val : AggVal, dt : Columnar::DataType, is_min : Bool) : Nil
+      private def retract_minmax_val(cell : AggCell, val : AggVal, dt : Arrow::DataType, is_min : Bool) : Nil
         if dt.kind.utf8_view?
           bag = cell.bag_str
           return unless bag
@@ -1275,12 +1276,12 @@ module Querious
       private def build_key_column(
         states : Array(GroupState),
         g_idx : Int32,
-        dt : Columnar::DataType,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        dt : Arrow::DataType,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         case dt.kind
         when .utf8_view?
-          b = Columnar::Utf8ViewArrayBuilder.new(states.size, pool: pool)
+          b = Arrow::Utf8ViewArrayBuilder.new(states.size, pool: pool)
           begin
             states.each do |st|
               v = st.key_values[g_idx]
@@ -1293,43 +1294,43 @@ module Querious
           end
         when .int64?, .timestamp?, .duration?
           vals = states.map { |st| st.key_values[g_idx].as(Int64?) }
-          Columnar::Int64Array.from_nullable(vals, pool: pool, data_type: dt)
+          Arrow::Int64Array.from_nullable(vals, pool: pool, data_type: dt)
         when .int32?, .date32?
           vals = states.map { |st| st.key_values[g_idx].as(Int32?) }
-          Columnar::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
+          Arrow::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
         when .int16?
           vals = states.map { |st| st.key_values[g_idx].as(Int16?) }
-          Columnar::Int16Array.from_nullable(vals, pool: pool)
+          Arrow::Int16Array.from_nullable(vals, pool: pool)
         when .int8?
           vals = states.map { |st| st.key_values[g_idx].as(Int8?) }
-          Columnar::Int8Array.from_nullable(vals, pool: pool)
+          Arrow::Int8Array.from_nullable(vals, pool: pool)
         when .uint64?
           vals = states.map { |st| st.key_values[g_idx].as(UInt64?) }
-          Columnar::UInt64Array.from_nullable(vals, pool: pool)
+          Arrow::UInt64Array.from_nullable(vals, pool: pool)
         when .uint32?
           vals = states.map { |st| st.key_values[g_idx].as(UInt32?) }
-          Columnar::UInt32Array.from_nullable(vals, pool: pool)
+          Arrow::UInt32Array.from_nullable(vals, pool: pool)
         when .uint16?
           vals = states.map { |st| st.key_values[g_idx].as(UInt16?) }
-          Columnar::UInt16Array.from_nullable(vals, pool: pool)
+          Arrow::UInt16Array.from_nullable(vals, pool: pool)
         when .uint8?
           vals = states.map { |st| st.key_values[g_idx].as(UInt8?) }
-          Columnar::UInt8Array.from_nullable(vals, pool: pool)
+          Arrow::UInt8Array.from_nullable(vals, pool: pool)
         when .float64?
           vals = states.map do |st|
             v = st.key_values[g_idx]
             v.nil? ? nil : v.as(CanonicalFloat64).value
           end
-          Columnar::Float64Array.from_nullable(vals, pool: pool)
+          Arrow::Float64Array.from_nullable(vals, pool: pool)
         when .float32?
           vals = states.map do |st|
             v = st.key_values[g_idx]
             v.nil? ? nil : v.as(CanonicalFloat32).value
           end
-          Columnar::Float32Array.from_nullable(vals, pool: pool)
+          Arrow::Float32Array.from_nullable(vals, pool: pool)
         when .boolean?
           vals = states.map { |st| st.key_values[g_idx].as(Bool?) }
-          Columnar::BooleanArray.from_nullable(vals, pool: pool)
+          Arrow::BooleanArray.from_nullable(vals, pool: pool)
         else
           raise UnsupportedError.new("IncrementalLiveAggregator unsupported output key type #{dt}")
         end
@@ -1339,30 +1340,30 @@ module Querious
         states : Array(GroupState),
         spec : LiveAggSpec,
         a_idx : Int32,
-        dt : Columnar::DataType,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        dt : Arrow::DataType,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         case spec.func
         when LiveAggFunc::CountAll, LiveAggFunc::Count
           vals = states.map { |st| st.cells[a_idx].count }
-          Columnar::Int64Array.from_values(vals, pool: pool)
+          Arrow::Int64Array.from_values(vals, pool: pool)
         when LiveAggFunc::Sum
           if dt.float?
             vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_f64 : nil }
-            Columnar::Float64Array.from_nullable(vals, pool: pool)
+            Arrow::Float64Array.from_nullable(vals, pool: pool)
           elsif unsigned_kind?(dt)
             vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_u64 : nil }
-            Columnar::UInt64Array.from_nullable(vals, pool: pool)
+            Arrow::UInt64Array.from_nullable(vals, pool: pool)
           else
             vals = states.map { |st| st.cells[a_idx].has_value ? st.cells[a_idx].sum_i64 : nil }
-            Columnar::Int64Array.from_nullable(vals, pool: pool)
+            Arrow::Int64Array.from_nullable(vals, pool: pool)
           end
         when LiveAggFunc::Avg
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.count > 0 ? (c.sum_f64 / c.count.to_f64) : nil
           end
-          Columnar::Float64Array.from_nullable(vals, pool: pool)
+          Arrow::Float64Array.from_nullable(vals, pool: pool)
         when LiveAggFunc::Min
           build_minmax_column(states, a_idx, dt, is_min: true, pool: pool)
         when LiveAggFunc::Max
@@ -1375,13 +1376,13 @@ module Querious
       private def build_minmax_column(
         states : Array(GroupState),
         a_idx : Int32,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         is_min : Bool,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         case dt.kind
         when .utf8_view?
-          b = Columnar::Utf8ViewArrayBuilder.new(states.size, pool: pool)
+          b = Arrow::Utf8ViewArrayBuilder.new(states.size, pool: pool)
           begin
             states.each do |st|
               c = st.cells[a_idx]
@@ -1398,67 +1399,67 @@ module Querious
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_f64 : c.max_f64) : nil
           end
-          Columnar::Float64Array.from_nullable(vals, pool: pool)
+          Arrow::Float64Array.from_nullable(vals, pool: pool)
         when .float32?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_f64.to_f32 : c.max_f64.to_f32) : nil
           end
-          Columnar::Float32Array.from_nullable(vals, pool: pool)
+          Arrow::Float32Array.from_nullable(vals, pool: pool)
         when .int64?, .timestamp?, .duration?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_i64 : c.max_i64) : nil
           end
-          Columnar::Int64Array.from_nullable(vals, pool: pool, data_type: dt)
+          Arrow::Int64Array.from_nullable(vals, pool: pool, data_type: dt)
         when .int32?, .date32?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_i64.to_i32 : c.max_i64.to_i32) : nil
           end
-          Columnar::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
+          Arrow::Int32Array.from_nullable(vals, pool: pool, data_type: dt)
         when .int16?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_i64.to_i16 : c.max_i64.to_i16) : nil
           end
-          Columnar::Int16Array.from_nullable(vals, pool: pool)
+          Arrow::Int16Array.from_nullable(vals, pool: pool)
         when .int8?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_i64.to_i8 : c.max_i64.to_i8) : nil
           end
-          Columnar::Int8Array.from_nullable(vals, pool: pool)
+          Arrow::Int8Array.from_nullable(vals, pool: pool)
         when .uint64?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_u64 : c.max_u64) : nil
           end
-          Columnar::UInt64Array.from_nullable(vals, pool: pool)
+          Arrow::UInt64Array.from_nullable(vals, pool: pool)
         when .uint32?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_u64.to_u32 : c.max_u64.to_u32) : nil
           end
-          Columnar::UInt32Array.from_nullable(vals, pool: pool)
+          Arrow::UInt32Array.from_nullable(vals, pool: pool)
         when .uint16?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_u64.to_u16 : c.max_u64.to_u16) : nil
           end
-          Columnar::UInt16Array.from_nullable(vals, pool: pool)
+          Arrow::UInt16Array.from_nullable(vals, pool: pool)
         when .uint8?
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_u64.to_u8 : c.max_u64.to_u8) : nil
           end
-          Columnar::UInt8Array.from_nullable(vals, pool: pool)
+          Arrow::UInt8Array.from_nullable(vals, pool: pool)
         else
           vals = states.map do |st|
             c = st.cells[a_idx]
             c.has_value ? (is_min ? c.min_i64 : c.max_i64) : nil
           end
-          Columnar::Int64Array.from_nullable(vals, pool: pool)
+          Arrow::Int64Array.from_nullable(vals, pool: pool)
         end
       end
     end

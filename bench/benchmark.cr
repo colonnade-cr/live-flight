@@ -93,23 +93,23 @@ module LiveFlightBench
   def self.run : Nil
     json_mode = ARGV.includes?("--json")
     results = [] of BenchResult
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
 
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.float64, nullable: false),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: false),
     ])
 
     services = ["gateway", "auth", "billing", "ingest", "query"]
-    batches = Array(Querious::Columnar::RecordBatch).new(5) do |b_idx|
+    batches = Array(Arrow::RecordBatch).new(5) do |b_idx|
       n = 10_000
       base = b_idx.to_i64 * n
-      Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| base + i }, pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| services[i % services.size] }, pool: pool),
-        Querious::Columnar::Float64Array.from_values(Array(Float64).new(n) { |i| (i % 500) * 0.25 + 1.0 }, pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| base + i }, pool: pool),
+        Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| services[i % services.size] }, pool: pool),
+        Arrow::Float64Array.from_values(Array(Float64).new(n) { |i| (i % 500) * 0.25 + 1.0 }, pool: pool),
+      ] of Arrow::ColumnArray)
     end
 
     source_frames = batches.map_with_index do |b, idx|
@@ -121,11 +121,11 @@ module LiveFlightBench
       )
     end
 
-    small_batch = Querious::Columnar::RecordBatch.new(schema, [
-      Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_values(["gateway", "ingest"], pool: pool),
-      Querious::Columnar::Float64Array.from_values([1.5, 4.25], pool: pool),
-    ] of Querious::Columnar::ColumnArray)
+    small_batch = Arrow::RecordBatch.new(schema, [
+      Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+      Arrow::Utf8ViewArray.from_values(["gateway", "ingest"], pool: pool),
+      Arrow::Float64Array.from_values([1.5, 4.25], pool: pool),
+    ] of Arrow::ColumnArray)
 
     begin
       # 1. LiveFrame + BincodeCodec + Arrow IPC FlightData roundtrip over 50k rows

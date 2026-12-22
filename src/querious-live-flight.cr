@@ -1,5 +1,5 @@
-require "querious-flight-sql"
-require "querious-arrow-ipc"
+require "arrow-flight"
+require "arrow-ipc"
 require "querious-cluster"
 require "querious-substrait"
 require "./querious/live_flight/frame"

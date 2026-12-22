@@ -1,8 +1,8 @@
 require "spec"
 require "../src/querious-live-flight"
 
-def with_checked_pool(limit_bytes : Int64? = nil, &block : Querious::Columnar::MemoryPool ->)
-  pool = Querious::Columnar::MemoryPool.new(limit_bytes: limit_bytes)
+def with_checked_pool(limit_bytes : Int64? = nil, &block : Arrow::MemoryPool ->)
+  pool = Arrow::MemoryPool.new(limit_bytes: limit_bytes)
   begin
     yield pool
     pool.used_bytes.should eq(0_i64)
@@ -12,25 +12,25 @@ def with_checked_pool(limit_bytes : Int64? = nil, &block : Querious::Columnar::M
   end
 end
 
-def make_sample_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.float64, nullable: false),
+def make_sample_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: false),
   ])
 end
 
 def make_sample_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   ids : Array(Int64),
   services : Array(String?),
   latencies : Array(Float64),
-) : Querious::Columnar::RecordBatch
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(ids, pool: pool).as(Querious::Columnar::ColumnArray),
-    Querious::Columnar::Utf8ViewArray.from_nullable(services, pool: pool).as(Querious::Columnar::ColumnArray),
-    Querious::Columnar::Float64Array.from_values(latencies, pool: pool).as(Querious::Columnar::ColumnArray),
+) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(ids, pool: pool).as(Arrow::ColumnArray),
+    Arrow::Utf8ViewArray.from_nullable(services, pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_values(latencies, pool: pool).as(Arrow::ColumnArray),
   ])
 end
 

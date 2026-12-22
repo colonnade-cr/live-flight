@@ -3,14 +3,50 @@ require "./spec_helper"
 include Querious
 include Querious::LiveFlight
 
+private class TestLivePeerFlightService
+  include Arrow::Flight::FlightService
+
+  def initialize(@session : Querious::Session)
+  end
+
+  def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
+    sql = String.new(descriptor.cmd)
+    plan = @session.sql(sql)
+    Arrow::Flight::FlightInfo.new(
+      Arrow::Flight::WireCodec.encode_schema(plan.schema),
+      descriptor,
+      [Arrow::Flight::FlightEndpoint.new(Arrow::Flight::Ticket.new("sql:#{sql}".to_slice))],
+    )
+  end
+
+  def list_flights(criteria : Arrow::Flight::Criteria) : Array(Arrow::Flight::FlightInfo)
+    [] of Arrow::Flight::FlightInfo
+  end
+
+  def do_get(ticket : Arrow::Flight::Ticket) : Arrow::BatchStream
+    raw = String.new(ticket.ticket)
+    sql = raw.starts_with?("sql:") ? raw[4..] : raw
+    @session.execute_stream(@session.sql(sql))
+  end
+
+  def do_put(descriptor : Arrow::Flight::FlightDescriptor, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Arrow::Flight::PutResult
+    batches.each(&.release)
+    Arrow::Flight::PutResult.new
+  end
+
+  def do_action(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
+    [] of Arrow::Flight::ActionResult
+  end
+end
+
 describe Querious::LiveFlight do
-  describe "LiveFrame <-> Flight::FlightData Arrow IPC wire round-trip" do
+  describe "LiveFrame <-> Arrow::Flight::FlightData Arrow IPC wire round-trip" do
     it "round-trips Schema, Data, Append, Update, Expire, Replace, Heartbeat, Warning, and Complete frames for primary and auxiliary tables" do
       with_checked_pool do |pool|
         schema = make_sample_schema
-        aux_schema = Columnar::Schema.new([
-          Columnar::Field.new("span_id", Columnar::DataType.int64, nullable: false),
-          Columnar::Field.new("op", Columnar::DataType.utf8_view, nullable: false),
+        aux_schema = Arrow::Schema.new([
+          Arrow::Field.new("span_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("op", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         cols = [
@@ -23,7 +59,7 @@ describe Querious::LiveFlight do
         schema_frame = LiveFrame.schema(schema, shape: ResponseShape::TimeSeries, table: nil, columns: cols)
         schema_fd = schema_frame.to_flight_data(pool)
         # Also verify Protobuf wire encoding of FlightData itself
-        schema_fd_wire = Flight::FlightData.from_proto(schema_fd.to_proto)
+        schema_fd_wire = Arrow::Flight::FlightData.from_proto(schema_fd.to_proto)
         decoded_schema_frame = LiveFrame.from_flight_data(schema_fd_wire, pool)
         begin
           decoded_schema_frame.kind.should eq(FrameKind::Schema)
@@ -41,7 +77,7 @@ describe Querious::LiveFlight do
 
         # 2. Schema frame (auxiliary table: "spans")
         aux_schema_frame = LiveFrame.schema(aux_schema, shape: ResponseShape::TraceTimeline, table: "spans")
-        aux_decoded = LiveFrame.from_flight_data(Flight::FlightData.from_proto(aux_schema_frame.to_flight_data(pool).to_proto), pool)
+        aux_decoded = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(aux_schema_frame.to_flight_data(pool).to_proto), pool)
         begin
           aux_decoded.kind.should eq(FrameKind::Schema)
           aux_decoded.table.should eq("spans")
@@ -55,7 +91,7 @@ describe Querious::LiveFlight do
         # 3. Data frame (primary table)
         data_batch = make_sample_batch(schema, pool, [10_i64, 20_i64], ["api", nil], [1.5, 42.25])
         data_frame = LiveFrame.data(data_batch, table: nil, start_row_id: 100_i64, watermark_ns: 1_000_i64)
-        decoded_data = LiveFrame.from_flight_data(Flight::FlightData.from_proto(data_frame.to_flight_data(pool).to_proto), pool)
+        decoded_data = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(data_frame.to_flight_data(pool).to_proto), pool)
         begin
           decoded_data.kind.should eq(FrameKind::Data)
           decoded_data.table.should be_nil
@@ -63,13 +99,13 @@ describe Querious::LiveFlight do
           decoded_data.metadata.watermark_ns.should eq(1_000_i64)
           b = decoded_data.batch.not_nil!
           b.row_count.should eq(2)
-          ids = b[0].as(Columnar::Int64Array)
+          ids = b[0].as(Arrow::Int64Array)
           ids[0].should eq(10_i64)
           ids[1].should eq(20_i64)
-          svcs = b[1].as(Columnar::Utf8ViewArray)
+          svcs = b[1].as(Arrow::Utf8ViewArray)
           svcs[0].should eq("api")
           svcs.null?(1).should be_true
-          lats = b[2].as(Columnar::Float64Array)
+          lats = b[2].as(Arrow::Float64Array)
           lats[0].should eq(1.5)
           lats[1].should eq(42.25)
         ensure
@@ -78,12 +114,12 @@ describe Querious::LiveFlight do
         end
 
         # 4. Append frame (auxiliary table: "spans")
-        span_batch = Columnar::RecordBatch.new(aux_schema, [
-          Columnar::Int64Array.from_values([7_i64, 8_i64], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Utf8ViewArray.from_values(["GET /", "DB query"], pool: pool).as(Columnar::ColumnArray),
+        span_batch = Arrow::RecordBatch.new(aux_schema, [
+          Arrow::Int64Array.from_values([7_i64, 8_i64], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Utf8ViewArray.from_values(["GET /", "DB query"], pool: pool).as(Arrow::ColumnArray),
         ])
         append_frame = LiveFrame.append(span_batch, table: "spans", start_row_id: 5_i64, watermark_ns: 2_500_i64)
-        decoded_append = LiveFrame.from_flight_data(Flight::FlightData.from_proto(append_frame.to_flight_data(pool).to_proto), pool)
+        decoded_append = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(append_frame.to_flight_data(pool).to_proto), pool)
         begin
           decoded_append.kind.should eq(FrameKind::Append)
           decoded_append.table.should eq("spans")
@@ -91,8 +127,8 @@ describe Querious::LiveFlight do
           decoded_append.metadata.watermark_ns.should eq(2_500_i64)
           b = decoded_append.batch.not_nil!
           b.row_count.should eq(2)
-          b[0].as(Columnar::Int64Array)[1].should eq(8_i64)
-          b[1].as(Columnar::Utf8ViewArray)[1].should eq("DB query")
+          b[0].as(Arrow::Int64Array)[1].should eq(8_i64)
+          b[1].as(Arrow::Utf8ViewArray)[1].should eq("DB query")
         ensure
           decoded_append.release
           append_frame.release
@@ -101,11 +137,11 @@ describe Querious::LiveFlight do
         # 5. Update frame
         upd_batch = make_sample_batch(schema, pool, [10_i64], ["api-v2"], [2.0])
         upd_frame = LiveFrame.update(upd_batch, row_id: 100_i64, watermark_ns: 3_000_i64)
-        decoded_upd = LiveFrame.from_flight_data(Flight::FlightData.from_proto(upd_frame.to_flight_data(pool).to_proto), pool)
+        decoded_upd = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(upd_frame.to_flight_data(pool).to_proto), pool)
         begin
           decoded_upd.kind.should eq(FrameKind::Update)
           decoded_upd.metadata.row_id.should eq(100_i64)
-          decoded_upd.batch.not_nil![1].as(Columnar::Utf8ViewArray)[0].should eq("api-v2")
+          decoded_upd.batch.not_nil![1].as(Arrow::Utf8ViewArray)[0].should eq("api-v2")
         ensure
           decoded_upd.release
           upd_frame.release
@@ -113,7 +149,7 @@ describe Querious::LiveFlight do
 
         # 6. Expire frame (no batch payload)
         exp_frame = LiveFrame.expire(row_id: 100_i64, table: "spans", watermark_ns: 4_000_i64)
-        exp_fd = Flight::FlightData.from_proto(exp_frame.to_flight_data(pool).to_proto)
+        exp_fd = Arrow::Flight::FlightData.from_proto(exp_frame.to_flight_data(pool).to_proto)
         exp_fd.data_body.should be_empty
         decoded_exp = LiveFrame.from_flight_data(exp_fd, pool)
         decoded_exp.kind.should eq(FrameKind::Expire)
@@ -127,11 +163,11 @@ describe Querious::LiveFlight do
         # 7. Replace frame
         rep_batch = make_sample_batch(schema, pool, [99_i64], ["edge"], [0.5])
         rep_frame = LiveFrame.replace(rep_batch, table: nil, watermark_ns: 5_000_i64)
-        decoded_rep = LiveFrame.from_flight_data(Flight::FlightData.from_proto(rep_frame.to_flight_data(pool).to_proto), pool)
+        decoded_rep = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(rep_frame.to_flight_data(pool).to_proto), pool)
         begin
           decoded_rep.kind.should eq(FrameKind::Replace)
           decoded_rep.metadata.watermark_ns.should eq(5_000_i64)
-          decoded_rep.batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(99_i64)
+          decoded_rep.batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(99_i64)
         ensure
           decoded_rep.release
           rep_frame.release
@@ -139,7 +175,7 @@ describe Querious::LiveFlight do
 
         # 8. Heartbeat frame
         hb_frame = LiveFrame.heartbeat(watermark_ns: 9_999_i64)
-        decoded_hb = LiveFrame.from_flight_data(Flight::FlightData.from_proto(hb_frame.to_flight_data(pool).to_proto), pool)
+        decoded_hb = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(hb_frame.to_flight_data(pool).to_proto), pool)
         decoded_hb.kind.should eq(FrameKind::Heartbeat)
         decoded_hb.metadata.watermark_ns.should eq(9_999_i64)
         decoded_hb.release
@@ -147,7 +183,7 @@ describe Querious::LiveFlight do
 
         # 9. Warning frame
         warn_frame = LiveFrame.warning("peer_unavailable", "node-b timed out", table: "spans")
-        decoded_warn = LiveFrame.from_flight_data(Flight::FlightData.from_proto(warn_frame.to_flight_data(pool).to_proto), pool)
+        decoded_warn = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(warn_frame.to_flight_data(pool).to_proto), pool)
         decoded_warn.kind.should eq(FrameKind::Warning)
         decoded_warn.table.should eq("spans")
         decoded_warn.metadata.warning_code.should eq("peer_unavailable")
@@ -158,7 +194,7 @@ describe Querious::LiveFlight do
         # 10. Complete frame
         stats = QueryStats.new(rows_returned: 42_i64, execution_time_us: 1_234_i64, warning_count: 1_i64)
         comp_frame = LiveFrame.complete(stats)
-        decoded_comp = LiveFrame.from_flight_data(Flight::FlightData.from_proto(comp_frame.to_flight_data(pool).to_proto), pool)
+        decoded_comp = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(comp_frame.to_flight_data(pool).to_proto), pool)
         decoded_comp.kind.should eq(FrameKind::Complete)
         decoded_comp.metadata.stats.should eq(stats)
         decoded_comp.release
@@ -444,9 +480,9 @@ describe Querious::LiveFlight do
     it "round-trips all 9 LiveFrame variants via WireFormat::Bincode and auto-detects in LiveFrame.from_flight_data with zero leaks" do
       with_checked_pool do |pool|
         schema = make_sample_schema
-        aux_schema = Columnar::Schema.new([
-          Columnar::Field.new("log_id", Columnar::DataType.int64, nullable: false),
-          Columnar::Field.new("body", Columnar::DataType.utf8_view, nullable: true),
+        aux_schema = Arrow::Schema.new([
+          Arrow::Field.new("log_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
         ])
 
         # 1. Schema frame (primary table normalized to None via primary_table: "spans")
@@ -461,7 +497,7 @@ describe Querious::LiveFlight do
         schema_fd.data_body.should be_empty
         schema_fd.app_metadata[0].should eq(0x00_u8)
 
-        decoded_schema = LiveFrame.from_flight_data(Flight::FlightData.from_proto(schema_fd.to_proto), pool)
+        decoded_schema = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(schema_fd.to_proto), pool)
         begin
           decoded_schema.kind.should eq(FrameKind::Schema)
           decoded_schema.table.should be_nil
@@ -471,9 +507,9 @@ describe Querious::LiveFlight do
           synth_schema = decoded_schema.schema.not_nil!
           synth_schema.fields.map(&.name).should eq(["id", "service", "latency_ms"])
           synth_schema.fields.map(&.data_type).should eq([
-            Columnar::DataType.int64,
-            Columnar::DataType.utf8_view,
-            Columnar::DataType.float64,
+            Arrow::DataType.int64,
+            Arrow::DataType.utf8_view,
+            Arrow::DataType.float64,
           ])
         ensure
           decoded_schema.release
@@ -484,7 +520,7 @@ describe Querious::LiveFlight do
         auto_schema_frame = LiveFrame.schema(aux_schema, shape: ResponseShape::Table, table: "l")
         auto_schema_fd = auto_schema_frame.to_flight_data(pool, WireFormat::Bincode, primary_table: "spans")
         auto_schema_fd.data_body.should be_empty
-        decoded_auto_schema = LiveFrame.from_flight_data(Flight::FlightData.from_proto(auto_schema_fd.to_proto), pool)
+        decoded_auto_schema = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(auto_schema_fd.to_proto), pool)
         begin
           decoded_auto_schema.table.should eq("l")
           decoded_auto_schema.schema.not_nil!.fields.map(&.name).should eq(["log_id", "body"])
@@ -499,39 +535,39 @@ describe Querious::LiveFlight do
         data_fd = data_frame.to_flight_data(pool, WireFormat::Bincode, primary_table: "spans")
         data_fd.data_header.should be_empty
         IO::ByteFormat::LittleEndian.decode(UInt32, data_fd.data_body[0, 4]).should eq(0xFFFFFFFF_u32)
-        decoded_data = LiveFrame.from_flight_data(Flight::FlightData.from_proto(data_fd.to_proto), pool)
+        decoded_data = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(data_fd.to_proto), pool)
         begin
           decoded_data.kind.should eq(FrameKind::Data)
           decoded_data.table.should be_nil
           b = decoded_data.batch.not_nil!
           b.row_count.should eq(2)
-          b[0].as(Columnar::Int64Array)[0].should eq(10_i64)
-          b[0].as(Columnar::Int64Array)[1].should eq(20_i64)
-          b[1].as(Columnar::Utf8ViewArray)[0].should eq("api")
-          b[1].as(Columnar::Utf8ViewArray).null?(1).should be_true
-          b[2].as(Columnar::Float64Array)[1].should eq(42.25)
+          b[0].as(Arrow::Int64Array)[0].should eq(10_i64)
+          b[0].as(Arrow::Int64Array)[1].should eq(20_i64)
+          b[1].as(Arrow::Utf8ViewArray)[0].should eq("api")
+          b[1].as(Arrow::Utf8ViewArray).null?(1).should be_true
+          b[2].as(Arrow::Float64Array)[1].should eq(42.25)
         ensure
           decoded_data.release
           data_frame.release
         end
 
         # 3. Append frame (auxiliary table "l")
-        log_batch = Columnar::RecordBatch.new(aux_schema, [
-          Columnar::Int64Array.from_values([101_i64], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Utf8ViewArray.from_nullable(["hello"], pool: pool).as(Columnar::ColumnArray),
+        log_batch = Arrow::RecordBatch.new(aux_schema, [
+          Arrow::Int64Array.from_values([101_i64], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Utf8ViewArray.from_nullable(["hello"], pool: pool).as(Arrow::ColumnArray),
         ])
         append_frame = LiveFrame.append(log_batch, table: "l", start_row_id: 50_i64, watermark_ns: 2_500_i64)
         append_fd = append_frame.to_flight_data(pool, WireFormat::Bincode, primary_table: "spans")
         append_fd.data_header.should be_empty
         append_fd.data_body.should_not be_empty
-        decoded_append = LiveFrame.from_flight_data(Flight::FlightData.from_proto(append_fd.to_proto), pool)
+        decoded_append = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(append_fd.to_proto), pool)
         begin
           decoded_append.kind.should eq(FrameKind::Append)
           decoded_append.table.should eq("l")
           decoded_append.metadata.start_row_id.should eq(50_i64)
           decoded_append.metadata.watermark_ns.should eq(2_500_i64)
-          decoded_append.batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(101_i64)
-          decoded_append.batch.not_nil![1].as(Columnar::Utf8ViewArray)[0].should eq("hello")
+          decoded_append.batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(101_i64)
+          decoded_append.batch.not_nil![1].as(Arrow::Utf8ViewArray)[0].should eq("hello")
         ensure
           decoded_append.release
           append_frame.release
@@ -543,13 +579,13 @@ describe Querious::LiveFlight do
         upd_fd = upd_frame.to_flight_data(pool, WireFormat::Bincode)
         upd_fd.data_header.should be_empty
         upd_fd.data_body.should_not be_empty
-        decoded_upd = LiveFrame.from_flight_data(Flight::FlightData.from_proto(upd_fd.to_proto), pool)
+        decoded_upd = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(upd_fd.to_proto), pool)
         begin
           decoded_upd.kind.should eq(FrameKind::Update)
           decoded_upd.table.should be_nil
           decoded_upd.metadata.row_id.should eq(100_i64)
           decoded_upd.metadata.watermark_ns.should eq(3_000_i64)
-          decoded_upd.batch.not_nil![1].as(Columnar::Utf8ViewArray)[0].should eq("api-v2")
+          decoded_upd.batch.not_nil![1].as(Arrow::Utf8ViewArray)[0].should eq("api-v2")
         ensure
           decoded_upd.release
           upd_frame.release
@@ -560,7 +596,7 @@ describe Querious::LiveFlight do
         exp_fd = exp_frame.to_flight_data(pool, WireFormat::Bincode, primary_table: "spans")
         exp_fd.data_header.should be_empty
         exp_fd.data_body.should be_empty
-        decoded_exp = LiveFrame.from_flight_data(Flight::FlightData.from_proto(exp_fd.to_proto), pool)
+        decoded_exp = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(exp_fd.to_proto), pool)
         decoded_exp.kind.should eq(FrameKind::Expire)
         decoded_exp.table.should eq("l")
         decoded_exp.metadata.row_id.should eq(100_i64)
@@ -575,12 +611,12 @@ describe Querious::LiveFlight do
         rep_fd = rep_frame.to_flight_data(pool, WireFormat::Bincode, primary_table: "spans")
         rep_fd.data_header.should be_empty
         rep_fd.data_body.should_not be_empty
-        decoded_rep = LiveFrame.from_flight_data(Flight::FlightData.from_proto(rep_fd.to_proto), pool)
+        decoded_rep = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(rep_fd.to_proto), pool)
         begin
           decoded_rep.kind.should eq(FrameKind::Replace)
           decoded_rep.table.should eq("l")
           decoded_rep.metadata.watermark_ns.should eq(5_000_i64)
-          decoded_rep.batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(99_i64)
+          decoded_rep.batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(99_i64)
         ensure
           decoded_rep.release
           rep_frame.release
@@ -591,7 +627,7 @@ describe Querious::LiveFlight do
         hb_fd = hb_frame.to_flight_data(pool, WireFormat::Bincode)
         hb_fd.data_header.should be_empty
         hb_fd.data_body.should be_empty
-        decoded_hb = LiveFrame.from_flight_data(Flight::FlightData.from_proto(hb_fd.to_proto), pool)
+        decoded_hb = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(hb_fd.to_proto), pool)
         decoded_hb.kind.should eq(FrameKind::Heartbeat)
         decoded_hb.metadata.watermark_ns.should eq(9_999_i64)
         decoded_hb.release
@@ -609,7 +645,7 @@ describe Querious::LiveFlight do
         comp_fd = comp_frame.to_flight_data(pool, WireFormat::Bincode)
         comp_fd.data_header.should be_empty
         comp_fd.data_body.should be_empty
-        decoded_comp = LiveFrame.from_flight_data(Flight::FlightData.from_proto(comp_fd.to_proto), pool)
+        decoded_comp = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(comp_fd.to_proto), pool)
         decoded_comp.kind.should eq(FrameKind::Complete)
         decoded_comp.metadata.stats.should eq(stats)
         decoded_comp.release
@@ -620,7 +656,7 @@ describe Querious::LiveFlight do
         warn_fd = warn_frame.to_flight_data(pool, WireFormat::Bincode)
         warn_fd.data_header.should be_empty
         warn_fd.data_body.should be_empty
-        decoded_warn = LiveFrame.from_flight_data(Flight::FlightData.from_proto(warn_fd.to_proto), pool)
+        decoded_warn = LiveFrame.from_flight_data(Arrow::Flight::FlightData.from_proto(warn_fd.to_proto), pool)
         decoded_warn.kind.should eq(FrameKind::Warning)
         decoded_warn.metadata.warning_code.should eq("peer_unavailable")
         decoded_warn.metadata.warning_message.should eq("node-b timed out")
@@ -665,8 +701,8 @@ describe Querious::LiveFlight do
     it "merges 3 snapshot legs with Schema deduplication per table, combined Complete stats, and zero leaks" do
       with_checked_pool do |pool|
         primary_schema = make_sample_schema
-        aux_schema = Columnar::Schema.new([
-          Columnar::Field.new("span_id", Columnar::DataType.int64, nullable: false),
+        aux_schema = Arrow::Schema.new([
+          Arrow::Field.new("span_id", Arrow::DataType.int64, nullable: false),
         ])
 
         leg1 = LiveStream.spawn(capacity: 4) do |sender|
@@ -686,8 +722,8 @@ describe Querious::LiveFlight do
 
         leg3 = LiveStream.spawn(capacity: 4) do |sender|
           sender.send(LiveFrame.schema(primary_schema, shape: ResponseShape::Table))
-          span_batch = Columnar::RecordBatch.new(aux_schema, [
-            Columnar::Int64Array.from_values([99_i64], pool: pool).as(Columnar::ColumnArray),
+          span_batch = Arrow::RecordBatch.new(aux_schema, [
+            Arrow::Int64Array.from_values([99_i64], pool: pool).as(Arrow::ColumnArray),
           ])
           sender.send(LiveFrame.data(span_batch, table: "spans"))
           sender.send(LiveFrame.data(make_sample_batch(primary_schema, pool, [6_i64], ["f"], [6.0])))
@@ -705,7 +741,7 @@ describe Querious::LiveFlight do
           primary_ids = [] of Int64
           frames.each do |f|
             if f.kind.data? && f.table.nil?
-              arr = f.batch.not_nil![0].as(Columnar::Int64Array)
+              arr = f.batch.not_nil![0].as(Arrow::Int64Array)
               arr.length.times { |i| primary_ids << arr[i].not_nil! }
             end
           end
@@ -713,7 +749,7 @@ describe Querious::LiveFlight do
 
           aux_data = frames.select { |f| f.kind.data? && f.table == "spans" }
           aux_data.size.should eq(1)
-          aux_data[0].batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(99_i64)
+          aux_data[0].batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(99_i64)
 
           warnings = frames.select(&.kind.warning?)
           warnings.size.should eq(1)
@@ -791,7 +827,7 @@ describe Querious::LiveFlight do
                 schema_count += 1
               when FrameKind::Append
                 append_count += 1
-                svc = frame.batch.not_nil![1].as(Columnar::Utf8ViewArray)[0]
+                svc = frame.batch.not_nil![1].as(Arrow::Utf8ViewArray)[0]
                 saw_leg1 = true if svc == "leg1"
                 saw_leg2 = true if svc == "leg2"
               when FrameKind::Heartbeat
@@ -873,12 +909,12 @@ describe Querious::LiveFlight do
           deltas[1].batch.not_nil!.row_count.should eq(2)
 
           deltas[2].row_id.should eq(2_i64)
-          deltas[2].batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(3_i64)
+          deltas[2].batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(3_i64)
 
           deltas[3].row_id.should eq(0_i64)
           deltas[3].watermark_ns.should eq(300_i64)
 
-          deltas[4].batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(10_i64)
+          deltas[4].batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(10_i64)
 
           deltas[5].watermark_ns.should eq(500_i64)
 
@@ -1004,7 +1040,7 @@ describe Querious::LiveFlight do
             ids = [] of Int64
             frames.each do |f|
               if f.kind.data?
-                col = f.batch.not_nil![0].as(Columnar::Int64Array)
+                col = f.batch.not_nil![0].as(Arrow::Int64Array)
                 col.length.times { |i| ids << col[i].not_nil! }
               end
             end
@@ -1102,7 +1138,7 @@ describe Querious::LiveFlight do
             data_ids = [] of Int64
             frames.each do |f|
               if f.kind.data?
-                col = f.batch.not_nil![0].as(Columnar::Int64Array)
+                col = f.batch.not_nil![0].as(Arrow::Int64Array)
                 col.length.times { |i| data_ids << col[i].not_nil! }
               end
             end
@@ -1210,7 +1246,7 @@ describe Querious::LiveFlight do
                 when FrameKind::Schema
                   schema_seen += 1
                 when FrameKind::Append
-                  svc = frame.batch.not_nil![1].as(Columnar::Utf8ViewArray)[0]
+                  svc = frame.batch.not_nil![1].as(Arrow::Utf8ViewArray)[0]
                   saw_a = true if svc == "live-a"
                   saw_b = true if svc == "live-b"
                 end
@@ -1242,20 +1278,20 @@ describe Querious::LiveFlight do
 
         # Remote peer FlightServer checking Bearer token and x-tenant-id header!
         seen_tenants = [] of String
-        seen_mutex = Mutex.new
+        seen_mutex = Sync::Mutex.new
         peer_session = Session.new(RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
         peer_batch = make_sample_batch(schema, pool, [10_i64, 20_i64], ["peer-svc", "peer-svc"], [5.5, 6.5])
         peer_tbl = peer_session.register_batches("events", schema, [peer_batch])
 
-        peer_service = Flight::QueriousFlightService.new(peer_session)
-        auth_cb = ->(hdrs : Hash(String, String)) : Flight::AuthContext? do
+        peer_service = TestLivePeerFlightService.new(peer_session)
+        auth_cb = ->(hdrs : Hash(String, String)) : Arrow::Flight::AuthContext? do
           return nil unless hdrs["authorization"]? == "Bearer cluster-tok"
           if tid = hdrs["x-tenant-id"]?
             seen_mutex.synchronize { seen_tenants << tid }
           end
-          Flight::AuthContext.new("coordinator", tenant_id: hdrs["x-tenant-id"]?)
+          Arrow::Flight::AuthContext.new("coordinator", tenant_id: hdrs["x-tenant-id"]?)
         end
-        peer_server = Flight::FlightServer.new(
+        peer_server = Arrow::Flight::FlightServer.new(
           peer_service,
           host: "127.0.0.1",
           port: 0,
@@ -1300,7 +1336,7 @@ describe Querious::LiveFlight do
             # Run 2 queries over scatter_gather_flight and verify connection pooling + per-query tenant override
             ["tenant-alpha", "tenant-beta"].each do |tid|
               stream = coord.scatter_gather_flight(
-                ticket: Flight::Ticket.new("sql:SELECT id, service, latency_ms FROM events"),
+                ticket: Arrow::Flight::Ticket.new("sql:SELECT id, service, latency_ms FROM events"),
                 live: false,
                 pool: pool,
                 tenant_id: tid,
@@ -1311,7 +1347,7 @@ describe Querious::LiveFlight do
                 ids = [] of Int64
                 frames.each do |f|
                   if f.kind.data? && (b = f.batch)
-                    arr = b[0].as(Columnar::Int64Array)
+                    arr = b[0].as(Arrow::Int64Array)
                     arr.length.times { |i| ids << arr[i].not_nil! }
                   end
                 end
@@ -1367,7 +1403,7 @@ describe Querious::LiveFlight do
               begin
                 f.kind.should eq(FrameKind::Append)
                 received_seqs << f.seq_id.not_nil!
-                received_ids << f.batch.not_nil![0].as(Columnar::Int64Array)[0].not_nil!
+                received_ids << f.batch.not_nil![0].as(Arrow::Int64Array)[0].not_nil!
               ensure
                 f.release
               end
@@ -1401,11 +1437,11 @@ describe Querious::LiveFlight do
     it "encodes Arrow schema once per stream via LiveStreamEncoder/Decoder and shrinks delta frames for JSON & Bincode" do
       with_checked_pool do |pool|
         schema_v1 = make_sample_schema
-        schema_v2 = Columnar::Schema.new([
-          Columnar::Field.new("id", Columnar::DataType.int64, nullable: false),
-          Columnar::Field.new("service", Columnar::DataType.utf8_view, nullable: true),
-          Columnar::Field.new("latency_ms", Columnar::DataType.float64, nullable: false),
-          Columnar::Field.new("region", Columnar::DataType.utf8_view, nullable: false),
+        schema_v2 = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         [WireFormat::Json, WireFormat::Bincode].each do |fmt|
@@ -1415,7 +1451,7 @@ describe Querious::LiveFlight do
           # 1. Schema frame establishes schema on stream
           sf = LiveFrame.schema(schema_v1, shape: ResponseShape::Table, seq_id: 1_u64)
           sf_fd = encoder.encode(sf, pool, wire_format: fmt)
-          sf_dec = decoder.decode(Flight::FlightData.from_proto(sf_fd.to_proto), pool)
+          sf_dec = decoder.decode(Arrow::Flight::FlightData.from_proto(sf_fd.to_proto), pool)
           sf_dec.kind.should eq(FrameKind::Schema)
           sf_dec.seq_id.should eq(1_u64)
           sf_dec.release
@@ -1430,34 +1466,34 @@ describe Querious::LiveFlight do
           # Schema-once frame MUST be strictly smaller than full self-contained frame!
           delta_fd.data_body.size.should be < full_fd.data_body.size
 
-          dec1 = decoder.decode(Flight::FlightData.from_proto(delta_fd.to_proto), pool)
+          dec1 = decoder.decode(Arrow::Flight::FlightData.from_proto(delta_fd.to_proto), pool)
           begin
             dec1.kind.should eq(FrameKind::Append)
             dec1.seq_id.should eq(2_u64)
             rb = dec1.batch.not_nil!
             rb.row_count.should eq(2)
-            rb[0].as(Columnar::Int64Array).to_a.should eq([10_i64, 20_i64])
-            rb[1].as(Columnar::Utf8ViewArray).to_a.should eq(["api", "db"])
+            rb[0].as(Arrow::Int64Array).to_a.should eq([10_i64, 20_i64])
+            rb[1].as(Arrow::Utf8ViewArray).to_a.should eq(["api", "db"])
           ensure
             dec1.release
             af1.release
           end
 
           # 3. Schema evolution: sending a batch with schema_v2 automatically re-emits Schema + RecordBatch!
-          b2 = Columnar::RecordBatch.new(schema_v2, [
-            Columnar::Int64Array.from_values([30_i64], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Utf8ViewArray.from_nullable(["edge"], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Float64Array.from_values([3.5], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Utf8ViewArray.from_values(["us-east"], pool: pool).as(Columnar::ColumnArray),
+          b2 = Arrow::RecordBatch.new(schema_v2, [
+            Arrow::Int64Array.from_values([30_i64], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Utf8ViewArray.from_nullable(["edge"], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Float64Array.from_values([3.5], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Utf8ViewArray.from_values(["us-east"], pool: pool).as(Arrow::ColumnArray),
           ])
           af2 = LiveFrame.replace(b2, seq_id: 3_u64)
           fd2 = encoder.encode(af2, pool, wire_format: fmt)
-          dec2 = decoder.decode(Flight::FlightData.from_proto(fd2.to_proto), pool)
+          dec2 = decoder.decode(Arrow::Flight::FlightData.from_proto(fd2.to_proto), pool)
           begin
             dec2.kind.should eq(FrameKind::Replace)
             rb2 = dec2.batch.not_nil!
             rb2.schema.column_names.should eq(["id", "service", "latency_ms", "region"])
-            rb2[3].as(Columnar::Utf8ViewArray)[0].should eq("us-east")
+            rb2[3].as(Arrow::Utf8ViewArray)[0].should eq("us-east")
           ensure
             dec2.release
             af2.release
@@ -1470,9 +1506,9 @@ describe Querious::LiveFlight do
   describe "IncrementalLiveAggregator & Time-Range / Consistent-Hash Hot Pruning" do
     it "seeds once from a pushed-down snapshot and incrementally folds HotOnly delta Append batches into debounced Replace frames in O(Delta) with zero leaks" do
       with_checked_pool do |pool|
-        input_schema = Columnar::Schema.new([
-          Columnar::Field.new("service", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("latency_ms", Columnar::DataType.float64, nullable: true),
+        input_schema = Arrow::Schema.new([
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: true),
         ])
 
         specs = [
@@ -1498,14 +1534,14 @@ describe Querious::LiveFlight do
         snapshot_invocations = Atomic(Int32).new(0)
         snapshot_provider = -> do
           snapshot_invocations.add(1)
-          b = Columnar::RecordBatch.new(agg.output_schema, [
-            Columnar::Utf8ViewArray.from_values(["api", "db"], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Float64Array.from_nullable([30.0, 50.0], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Float64Array.from_nullable([10.0, 50.0], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Float64Array.from_nullable([20.0, 50.0], pool: pool).as(Columnar::ColumnArray),
-            Columnar::Float64Array.from_nullable([15.0, 50.0], pool: pool).as(Columnar::ColumnArray),
+          b = Arrow::RecordBatch.new(agg.output_schema, [
+            Arrow::Utf8ViewArray.from_values(["api", "db"], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Int64Array.from_values([2_i64, 1_i64], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Float64Array.from_nullable([30.0, 50.0], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Float64Array.from_nullable([10.0, 50.0], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Float64Array.from_nullable([20.0, 50.0], pool: pool).as(Arrow::ColumnArray),
+            Arrow::Float64Array.from_nullable([15.0, 50.0], pool: pool).as(Arrow::ColumnArray),
           ])
           [b]
         end
@@ -1522,25 +1558,25 @@ describe Querious::LiveFlight do
         spawn do
           begin
             # Delta 1: api=30.0, api=nil (cnt_all+2, cnt_lat+1, sum+30)
-            d1 = Columnar::RecordBatch.new(input_schema, [
-              Columnar::Utf8ViewArray.from_values(["api", "api"], pool: pool).as(Columnar::ColumnArray),
-              Columnar::Float64Array.from_nullable([30.0, nil], pool: pool).as(Columnar::ColumnArray),
+            d1 = Arrow::RecordBatch.new(input_schema, [
+              Arrow::Utf8ViewArray.from_values(["api", "api"], pool: pool).as(Arrow::ColumnArray),
+              Arrow::Float64Array.from_nullable([30.0, nil], pool: pool).as(Arrow::ColumnArray),
             ])
             delta_sender.send(LiveFrame.append(d1, watermark_ns: 1_000_i64))
 
             # Delta 2..4: rapid burst for api & db
             [5.0, 45.0, 10.0].each_with_index do |lat, idx|
-              d = Columnar::RecordBatch.new(input_schema, [
-                Columnar::Utf8ViewArray.from_values([idx == 1 ? "db" : "api"], pool: pool).as(Columnar::ColumnArray),
-                Columnar::Float64Array.from_nullable([lat], pool: pool).as(Columnar::ColumnArray),
+              d = Arrow::RecordBatch.new(input_schema, [
+                Arrow::Utf8ViewArray.from_values([idx == 1 ? "db" : "api"], pool: pool).as(Arrow::ColumnArray),
+                Arrow::Float64Array.from_nullable([lat], pool: pool).as(Arrow::ColumnArray),
               ])
               delta_sender.send(LiveFrame.append(d, watermark_ns: (2_000 + idx * 100).to_i64))
             end
 
             # Delta 5: brand new group "edge" with latency 2.5
-            d5 = Columnar::RecordBatch.new(input_schema, [
-              Columnar::Utf8ViewArray.from_values(["edge"], pool: pool).as(Columnar::ColumnArray),
-              Columnar::Float64Array.from_nullable([2.5], pool: pool).as(Columnar::ColumnArray),
+            d5 = Arrow::RecordBatch.new(input_schema, [
+              Arrow::Utf8ViewArray.from_values(["edge"], pool: pool).as(Arrow::ColumnArray),
+              Arrow::Float64Array.from_nullable([2.5], pool: pool).as(Arrow::ColumnArray),
             ])
             delta_sender.send(LiveFrame.append(d5, watermark_ns: 3_000_i64))
 
@@ -1567,13 +1603,13 @@ describe Querious::LiveFlight do
 
           final_batch = replaces.last.batch.not_nil!
           by_svc = {} of String => {Int64, Int64, Float64, Float64, Float64, Float64}
-          svcs = final_batch["service"].as(Columnar::Utf8ViewArray)
-          c_all = final_batch["cnt_all"].as(Columnar::Int64Array)
-          c_lat = final_batch["cnt_lat"].as(Columnar::Int64Array)
-          s_lat = final_batch["sum_lat"].as(Columnar::Float64Array)
-          mn_lat = final_batch["min_lat"].as(Columnar::Float64Array)
-          mx_lat = final_batch["max_lat"].as(Columnar::Float64Array)
-          av_lat = final_batch["avg_lat"].as(Columnar::Float64Array)
+          svcs = final_batch["service"].as(Arrow::Utf8ViewArray)
+          c_all = final_batch["cnt_all"].as(Arrow::Int64Array)
+          c_lat = final_batch["cnt_lat"].as(Arrow::Int64Array)
+          s_lat = final_batch["sum_lat"].as(Arrow::Float64Array)
+          mn_lat = final_batch["min_lat"].as(Arrow::Float64Array)
+          mx_lat = final_batch["max_lat"].as(Arrow::Float64Array)
+          av_lat = final_batch["avg_lat"].as(Arrow::Float64Array)
 
           final_batch.row_count.times do |r|
             by_svc[svcs[r].not_nil!] = {
@@ -1670,7 +1706,7 @@ describe Querious::LiveFlight do
               remote_hot_calls.get.should eq(0)
               data_frames = hist_frames.select(&.kind.data?)
               data_frames.size.should eq(1)
-              data_frames[0].batch.not_nil![0].as(Columnar::Int64Array)[0].should eq(999_i64)
+              data_frames[0].batch.not_nil![0].as(Arrow::Int64Array)[0].should eq(999_i64)
             ensure
               hist_frames.each(&.release)
             end
@@ -1948,12 +1984,12 @@ describe Querious::LiveFlight do
     it "IncrementalLiveAggregator handles Int8/16/UInt8/16/UInt64, NaN keys, Expire/Update retractions, max_groups, and strict AVG count seeding" do
       with_checked_pool do |pool|
         # 1. Int8/Int16/UInt8/UInt16/UInt64 keys & large UInt64 values (> Int64::MAX)
-        wide_schema = Columnar::Schema.new([
-          Columnar::Field.new("k_i8", Columnar::DataType.int8, nullable: false),
-          Columnar::Field.new("k_i16", Columnar::DataType.int16, nullable: false),
-          Columnar::Field.new("k_u8", Columnar::DataType.uint8, nullable: false),
-          Columnar::Field.new("k_u16", Columnar::DataType.uint16, nullable: false),
-          Columnar::Field.new("v_u64", Columnar::DataType.uint64, nullable: false),
+        wide_schema = Arrow::Schema.new([
+          Arrow::Field.new("k_i8", Arrow::DataType.int8, nullable: false),
+          Arrow::Field.new("k_i16", Arrow::DataType.int16, nullable: false),
+          Arrow::Field.new("k_u8", Arrow::DataType.uint8, nullable: false),
+          Arrow::Field.new("k_u16", Arrow::DataType.uint16, nullable: false),
+          Arrow::Field.new("v_u64", Arrow::DataType.uint64, nullable: false),
         ])
         big1 = 10_000_000_000_000_000_000_u64 # > Int64::MAX
         big2 = 5_000_000_000_000_000_000_u64  # sum = 15e18 (> Int64::MAX, < UInt64::MAX)
@@ -1967,12 +2003,12 @@ describe Querious::LiveFlight do
           ],
           pool: pool,
         )
-        wb = Columnar::RecordBatch.new(wide_schema, [
-          Columnar::Int8Array.from_values([-5_i8, -5_i8], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Int16Array.from_values([300_i16, 300_i16], pool: pool).as(Columnar::ColumnArray),
-          Columnar::UInt8Array.from_values([200_u8, 200_u8], pool: pool).as(Columnar::ColumnArray),
-          Columnar::UInt16Array.from_values([60000_u16, 60000_u16], pool: pool).as(Columnar::ColumnArray),
-          Columnar::UInt64Array.from_values([big1, big2], pool: pool).as(Columnar::ColumnArray),
+        wb = Arrow::RecordBatch.new(wide_schema, [
+          Arrow::Int8Array.from_values([-5_i8, -5_i8], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Int16Array.from_values([300_i16, 300_i16], pool: pool).as(Arrow::ColumnArray),
+          Arrow::UInt8Array.from_values([200_u8, 200_u8], pool: pool).as(Arrow::ColumnArray),
+          Arrow::UInt16Array.from_values([60000_u16, 60000_u16], pool: pool).as(Arrow::ColumnArray),
+          Arrow::UInt64Array.from_values([big1, big2], pool: pool).as(Arrow::ColumnArray),
         ])
         begin
           wide_agg.fold_batch(wb)
@@ -1982,21 +2018,21 @@ describe Querious::LiveFlight do
         ws = wide_agg.snapshot_batch(pool)
         begin
           ws.row_count.should eq(1)
-          ws[0].as(Columnar::Int8Array)[0].should eq(-5_i8)
-          ws[1].as(Columnar::Int16Array)[0].should eq(300_i16)
-          ws[2].as(Columnar::UInt8Array)[0].should eq(200_u8)
-          ws[3].as(Columnar::UInt16Array)[0].should eq(60000_u16)
-          ws[4].as(Columnar::UInt64Array)[0].should eq(big1 + big2)
-          ws[5].as(Columnar::UInt64Array)[0].should eq(big2)
-          ws[6].as(Columnar::UInt64Array)[0].should eq(big1)
+          ws[0].as(Arrow::Int8Array)[0].should eq(-5_i8)
+          ws[1].as(Arrow::Int16Array)[0].should eq(300_i16)
+          ws[2].as(Arrow::UInt8Array)[0].should eq(200_u8)
+          ws[3].as(Arrow::UInt16Array)[0].should eq(60000_u16)
+          ws[4].as(Arrow::UInt64Array)[0].should eq(big1 + big2)
+          ws[5].as(Arrow::UInt64Array)[0].should eq(big2)
+          ws[6].as(Arrow::UInt64Array)[0].should eq(big1)
         ensure
           ws.release
         end
 
         # 2. NaN and -0.0/+0.0 group key canonicalization
-        nan_schema = Columnar::Schema.new([
-          Columnar::Field.new("k_f64", Columnar::DataType.float64, nullable: false),
-          Columnar::Field.new("v", Columnar::DataType.int64, nullable: false),
+        nan_schema = Arrow::Schema.new([
+          Arrow::Field.new("k_f64", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
         ])
         nan_agg = IncrementalLiveAggregator.new(
           input_schema: nan_schema,
@@ -2004,9 +2040,9 @@ describe Querious::LiveFlight do
           agg_specs: [LiveAggSpec.count_all("cnt"), LiveAggSpec.sum("v", "sum_v")],
           pool: pool,
         )
-        nb = Columnar::RecordBatch.new(nan_schema, [
-          Columnar::Float64Array.from_values([Float64::NAN, Float64::NAN, -0.0, 0.0], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Int64Array.from_values([10_i64, 20_i64, 3_i64, 7_i64], pool: pool).as(Columnar::ColumnArray),
+        nb = Arrow::RecordBatch.new(nan_schema, [
+          Arrow::Float64Array.from_values([Float64::NAN, Float64::NAN, -0.0, 0.0], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Int64Array.from_values([10_i64, 20_i64, 3_i64, 7_i64], pool: pool).as(Arrow::ColumnArray),
         ])
         begin
           nan_agg.fold_batch(nb)
@@ -2017,20 +2053,20 @@ describe Querious::LiveFlight do
         ns = nan_agg.snapshot_batch(pool)
         begin
           ns.row_count.should eq(2)
-          nan_idx = ns[0].as(Columnar::Float64Array)[0].not_nil!.nan? ? 0 : 1
+          nan_idx = ns[0].as(Arrow::Float64Array)[0].not_nil!.nan? ? 0 : 1
           zero_idx = 1 - nan_idx
-          ns[1].as(Columnar::Int64Array)[nan_idx].should eq(2_i64)
-          ns[2].as(Columnar::Int64Array)[nan_idx].should eq(30_i64)
-          ns[1].as(Columnar::Int64Array)[zero_idx].should eq(2_i64)
-          ns[2].as(Columnar::Int64Array)[zero_idx].should eq(10_i64)
+          ns[1].as(Arrow::Int64Array)[nan_idx].should eq(2_i64)
+          ns[2].as(Arrow::Int64Array)[nan_idx].should eq(30_i64)
+          ns[1].as(Arrow::Int64Array)[zero_idx].should eq(2_i64)
+          ns[2].as(Arrow::Int64Array)[zero_idx].should eq(10_i64)
         ensure
           ns.release
         end
 
         # 3. Expire & Update retractions (including cross-group update, exact MIN/MAX recompute, and empty group removal)
-        ret_schema = Columnar::Schema.new([
-          Columnar::Field.new("svc", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("lat", Columnar::DataType.float64, nullable: true),
+        ret_schema = Arrow::Schema.new([
+          Arrow::Field.new("svc", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("lat", Arrow::DataType.float64, nullable: true),
         ])
         ret_agg = IncrementalLiveAggregator.new(
           input_schema: ret_schema,
@@ -2050,16 +2086,16 @@ describe Querious::LiveFlight do
         spawn do
           begin
             # Append row_id 1: (api, 10.0), row_id 2: (api, 50.0), row_id 3: (db, 100.0)
-            b1 = Columnar::RecordBatch.new(ret_schema, [
-              Columnar::Utf8ViewArray.from_values(["api", "api", "db"], pool: pool).as(Columnar::ColumnArray),
-              Columnar::Float64Array.from_nullable([10.0, 50.0, 100.0], pool: pool).as(Columnar::ColumnArray),
+            b1 = Arrow::RecordBatch.new(ret_schema, [
+              Arrow::Utf8ViewArray.from_values(["api", "api", "db"], pool: pool).as(Arrow::ColumnArray),
+              Arrow::Float64Array.from_nullable([10.0, 50.0, 100.0], pool: pool).as(Arrow::ColumnArray),
             ])
             dsender.send(LiveFrame.append(b1, start_row_id: 1_i64))
 
             # Update row_id 2: (api, 50.0) -> (api, 20.0) => api now has [10.0, 20.0] (max drops 50 -> 20!)
-            bu = Columnar::RecordBatch.new(ret_schema, [
-              Columnar::Utf8ViewArray.from_values(["api"], pool: pool).as(Columnar::ColumnArray),
-              Columnar::Float64Array.from_nullable([20.0], pool: pool).as(Columnar::ColumnArray),
+            bu = Arrow::RecordBatch.new(ret_schema, [
+              Arrow::Utf8ViewArray.from_values(["api"], pool: pool).as(Arrow::ColumnArray),
+              Arrow::Float64Array.from_nullable([20.0], pool: pool).as(Arrow::ColumnArray),
             ])
             dsender.send(LiveFrame.update(bu, row_id: 2_i64))
 
@@ -2078,12 +2114,12 @@ describe Querious::LiveFlight do
         begin
           last_rep = rframes.select(&.kind.replace?).last.batch.not_nil!
           last_rep.row_count.should eq(1)
-          last_rep[0].as(Columnar::Utf8ViewArray)[0].should eq("api")
-          last_rep[1].as(Columnar::Int64Array)[0].should eq(1_i64)
-          last_rep[2].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
-          last_rep[3].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
-          last_rep[4].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
-          last_rep[5].as(Columnar::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[0].as(Arrow::Utf8ViewArray)[0].should eq("api")
+          last_rep[1].as(Arrow::Int64Array)[0].should eq(1_i64)
+          last_rep[2].as(Arrow::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[3].as(Arrow::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[4].as(Arrow::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
+          last_rep[5].as(Arrow::Float64Array)[0].not_nil!.should be_close(20.0, 1e-6)
         ensure
           rframes.each(&.release)
         end
@@ -2096,9 +2132,9 @@ describe Querious::LiveFlight do
           pool: pool,
           max_groups: 2,
         )
-        cb = Columnar::RecordBatch.new(ret_schema, [
-          Columnar::Utf8ViewArray.from_values(["g1", "g2", "g3", "g4"], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Float64Array.from_nullable([1.0, 2.0, 3.0, 4.0], pool: pool).as(Columnar::ColumnArray),
+        cb = Arrow::RecordBatch.new(ret_schema, [
+          Arrow::Utf8ViewArray.from_values(["g1", "g2", "g3", "g4"], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Float64Array.from_nullable([1.0, 2.0, 3.0, 4.0], pool: pool).as(Arrow::ColumnArray),
         ])
         begin
           cap_agg.fold_batch(cb)
@@ -2115,9 +2151,9 @@ describe Querious::LiveFlight do
           agg_specs: [LiveAggSpec.avg("lat", "avg_lat")],
           pool: pool,
         )
-        bad_snap = Columnar::RecordBatch.new(avg_only_agg.output_schema, [
-          Columnar::Utf8ViewArray.from_values(["api"], pool: pool).as(Columnar::ColumnArray),
-          Columnar::Float64Array.from_nullable([15.0], pool: pool).as(Columnar::ColumnArray),
+        bad_snap = Arrow::RecordBatch.new(avg_only_agg.output_schema, [
+          Arrow::Utf8ViewArray.from_values(["api"], pool: pool).as(Arrow::ColumnArray),
+          Arrow::Float64Array.from_nullable([15.0], pool: pool).as(Arrow::ColumnArray),
         ])
         begin
           expect_raises(ArgumentError, /requires a count column/) do

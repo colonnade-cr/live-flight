@@ -22,8 +22,8 @@ module Querious
       getter kind : ViewDeltaKind
       getter table : String?
       getter shape : ResponseShape?
-      getter schema : Columnar::Schema?
-      getter batch : Columnar::RecordBatch?
+      getter schema : Arrow::Schema?
+      getter batch : Arrow::RecordBatch?
       getter row_id : Int64?
       getter watermark_ns : Int64?
       getter message : String?
@@ -35,8 +35,8 @@ module Querious
         @kind : ViewDeltaKind,
         @table : String? = nil,
         @shape : ResponseShape? = nil,
-        @schema : Columnar::Schema? = nil,
-        @batch : Columnar::RecordBatch? = nil,
+        @schema : Arrow::Schema? = nil,
+        @batch : Arrow::RecordBatch? = nil,
         @row_id : Int64? = nil,
         @watermark_ns : Int64? = nil,
         @message : String? = nil,

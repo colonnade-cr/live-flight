@@ -12,11 +12,11 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  querious-flight-sql:
-    github: querious-cr/flight-sql
+  arrow-flight:
+    github: arrow-cr/arrow-flight
     branch: main
-  querious-arrow-ipc:
-    github: querious-cr/arrow-ipc
+  arrow-ipc:
+    github: arrow-cr/arrow-ipc
     branch: main
   querious-cluster:
     github: querious-cr/cluster
