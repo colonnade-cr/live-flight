@@ -3,6 +3,7 @@ require "../src/querious-live-flight"
 
 include Querious
 include Querious::LiveFlight
+alias Flight = Arrow::Flight
 
 # ---------------------------------------------------------------------------
 # Helpers & Canonical Differential Comparison
