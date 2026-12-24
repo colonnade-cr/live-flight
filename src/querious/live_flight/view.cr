@@ -84,6 +84,15 @@ module Querious
     # - `Heartbeat`        -> `Heartbeat`
     # - `Warning`          -> `Warning`
     # - `Complete`         -> absorbed (channel closes cleanly)
+    #
+    # ```
+    # strategy = Querious::LiveFlight::TableViewStrategy.new
+    # deltas = strategy.transform(live_stream)
+    # while delta = deltas.receive?
+    #   puts delta.kind
+    #   delta.release
+    # end
+    # ```
     class TableViewStrategy < ViewStrategy
       def transform(stream : LiveStream, capacity : Int32 = 16) : Channel(ViewDelta | Nil)
         out_ch = Channel(ViewDelta | Nil).new(capacity)

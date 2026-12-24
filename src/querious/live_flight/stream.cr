@@ -804,6 +804,17 @@ module Querious
     # Multi-subscriber live publisher backed by a `LiveReplayBuffer` so clients
     # can connect fresh or reconnect with `resume_from_seq : UInt64?` and
     # receive missed frames seamlessly followed by live updates.
+    #
+    # ```
+    # hub = Querious::LiveFlight::ResumableLiveHub.new(replay_capacity: 256)
+    # seq = hub.publish(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # stream = hub.subscribe(resume_from_seq: seq - 1)
+    # if frame = stream.next_frame
+    #   frame.release
+    # end
+    # stream.close
+    # hub.close
+    # ```
     class ResumableLiveHub
       getter replay_buffer : LiveReplayBuffer
 

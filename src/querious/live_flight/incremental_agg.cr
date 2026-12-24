@@ -119,6 +119,19 @@ module Querious
     #    $O(\text{groups})$ on the configured `debounce_interval`.
     #
     # Thread-safe and off-GC leak-free.
+    #
+    # ```
+    # specs = [
+    #   Querious::LiveFlight::LiveAggSpec.count_all("cnt"),
+    #   Querious::LiveFlight::LiveAggSpec.sum("value", "total"),
+    # ]
+    # agg = Querious::LiveFlight::IncrementalLiveAggregator.new(
+    #   input_schema,
+    #   group_columns: ["service"],
+    #   agg_specs: specs,
+    #   debounce_interval: 100.milliseconds,
+    # )
+    # ```
     class IncrementalLiveAggregator
       # Canonicalized Float64 key wrapper so all `NaN` values coalesce into a
       # single group and `-0.0` equals `+0.0`.

@@ -18,6 +18,15 @@ module Querious
     # - Converts remote peer errors or timeouts into `FrameKind::Warning`
     #   (`warning_code: "peer_unavailable"`) so healthy peers still deliver partial results
     # - Merges all legs via `StreamMultiplexer.merge_legs`
+    #
+    # ```
+    # coordinator = Querious::LiveFlight::ClusterQueryCoordinator.new(membership, leg_timeout: 15.seconds)
+    # stream = coordinator.scatter_gather_flight(Arrow::Flight::Ticket.new("sql:SELECT 1"))
+    # while frame = stream.next_frame
+    #   frame.release
+    # end
+    # coordinator.close
+    # ```
     class ClusterQueryCoordinator
       getter membership : Cluster::ClusterMembership
       getter leg_timeout : Time::Span

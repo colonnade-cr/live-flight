@@ -142,6 +142,14 @@ module Querious
     # Ownership:
     # A `LiveFrame` owns its optional `@batch`. Call `#release` deterministically
     # when done consuming a frame; `#release` is thread-safe and idempotent.
+    #
+    # ```
+    # frame = Querious::LiveFlight::LiveFrame.heartbeat(Time.utc.to_unix_ns.to_i64)
+    # flight_data = frame.to_flight_data
+    # decoded = Querious::LiveFlight::LiveFrame.from_flight_data(flight_data)
+    # decoded.release
+    # frame.release
+    # ```
     class LiveFrame
       getter metadata : FrameMetadata
       getter schema : Arrow::Schema?
