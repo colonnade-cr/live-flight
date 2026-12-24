@@ -12,6 +12,8 @@ module Querious
       @warning_code : String? = nil
       @warning_message : String? = nil
 
+      # Records a pending out-of-band warning (`code`, `message`), returning
+      # `true` if no warning was already pending in the slot.
       def flag(code : String, message : String) : Bool
         @mutex.synchronize do
           first = @warning_code.nil?
@@ -21,6 +23,8 @@ module Querious
         end
       end
 
+      # Atomically takes and clears any pending `{code, message}` warning,
+      # returning `nil` if the slot is empty.
       def take : {String, String}?
         @mutex.synchronize do
           if code = @warning_code
@@ -37,13 +41,23 @@ module Querious
 
     # Producer-side handle for pushing `LiveFrame`s into a bounded `LiveStream`
     # channel with automatic backpressure and leak-free early cancellation.
+    #
+    # ```
+    # sender, stream = Querious::LiveFlight::LiveStream.pipe(capacity: 8)
+    # sender.send(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # sender.finish
+    # stream.each(&.release)
+    # ```
     class LiveStreamSender
+      # Underlying bounded channel shared with the consumer `LiveStream`.
       getter channel : Channel(LiveFrame | Nil)
+      # Cooperative cancellation token signaled when the consumer closes early.
       getter cancellation : CancellationToken
 
       @finished = Atomic(Bool).new(false)
       @pending_warning : PendingWarningSlot?
 
+      # Creates a sender wrapping `channel`, cooperative `cancellation`, and optional `pending_warning` slot.
       def initialize(
         @channel : Channel(LiveFrame | Nil),
         @cancellation : CancellationToken = CancellationToken.new,
@@ -51,11 +65,13 @@ module Querious
       )
       end
 
+      # Returns `true` if the downstream consumer has requested cancellation.
       @[AlwaysInline]
       def cancelled? : Bool
         @cancellation.cancelled?
       end
 
+      # Returns `true` if `#finish` has already been called.
       @[AlwaysInline]
       def finished? : Bool
         @finished.get
@@ -120,7 +136,19 @@ module Querious
 
     # Bounded channel-backed pull stream of `LiveFrame`s with cooperative
     # `CancellationToken` and zero-leak cleanup on `#close`.
+    #
+    # ```
+    # stream = Querious::LiveFlight::LiveStream.spawn(capacity: 4) do |sender|
+    #   sender.send(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    #   sender.send(Querious::LiveFlight::LiveFrame.complete)
+    # end
+    # stream.each do |frame|
+    #   puts frame.kind
+    #   frame.release
+    # end
+    # ```
     class LiveStream
+      # Cooperative cancellation token triggered when `#close` is called.
       getter cancellation : CancellationToken
 
       @channel : Channel(LiveFrame | Nil)
@@ -128,6 +156,8 @@ module Querious
       @on_close : Proc(Nil)?
       @pending_warning : PendingWarningSlot?
 
+      # Creates a `LiveStream` pulling frames from `channel` with optional
+      # `cancellation`, `on_close` hook, and `pending_warning` slot.
       def initialize(
         @channel : Channel(LiveFrame | Nil),
         @cancellation : CancellationToken = CancellationToken.new,
@@ -190,11 +220,13 @@ module Querious
         end
       end
 
+      # Returns `true` if `#close` has been called or the stream reached EOF.
       @[AlwaysInline]
       def closed? : Bool
         @closed.get
       end
 
+      # Returns `true` if `#cancellation` has been triggered.
       @[AlwaysInline]
       def cancelled? : Bool
         @cancellation.cancelled?
@@ -300,8 +332,23 @@ module Querious
     # Lightweight background timer fiber that periodically emits
     # `FrameKind::Heartbeat` frames carrying the latest watermark until
     # explicitly stopped or the target `LiveStreamSender` is cancelled/closed.
+    #
+    # ```
+    # sender, stream = Querious::LiveFlight::LiveStream.pipe
+    # emitter = Querious::LiveFlight::HeartbeatEmitter.new(
+    #   sender,
+    #   interval: 500.milliseconds,
+    #   initial_watermark_ns: 1_000_i64,
+    # ).start
+    # emitter.update_watermark(2_000_i64)
+    # emitter.stop
+    # sender.finish
+    # stream.close
+    # ```
     class HeartbeatEmitter
+      # Interval between consecutive emitted heartbeat frames.
       getter interval : Time::Span
+      # Optional logical table name tagged on emitted heartbeat frames.
       getter table : String?
 
       @sender : LiveStreamSender
@@ -312,6 +359,10 @@ module Querious
       @stop_ch = Channel(Nil).new(1)
       @done_ch = Channel(Nil).new(1)
 
+      # Creates a `HeartbeatEmitter` targeting `sender` at the given `interval`.
+      #
+      # Supply `watermark_provider` to compute watermarks dynamically on each tick,
+      # or call `#update_watermark` to advance `initial_watermark_ns` manually.
       def initialize(
         @sender : LiveStreamSender,
         @interval : Time::Span = 1.second,
@@ -322,10 +373,13 @@ module Querious
         @watermark_ns = Atomic(Int64).new(initial_watermark_ns)
       end
 
+      # Atomically updates the watermark reported by subsequent heartbeat ticks.
       def update_watermark(watermark_ns : Int64) : Nil
         @watermark_ns.set(watermark_ns)
       end
 
+      # Returns the current watermark value in nanoseconds, invoking the
+      # configured watermark provider if present.
       def current_watermark_ns : Int64
         if provider = @watermark_provider
           provider.call
@@ -334,6 +388,7 @@ module Querious
         end
       end
 
+      # Spawns the background heartbeat timer fiber and returns `self`. Idempotent.
       def start : self
         return self if @started.swap(true)
 
@@ -358,12 +413,14 @@ module Querious
         self
       end
 
+      # Stops the heartbeat fiber and waits for it to exit cleanly. Idempotent.
       def stop : Nil
         return if @stopped.swap(true)
         @stop_ch.close
         @done_ch.receive? if @started.get
       end
 
+      # Returns `true` if `#stop` has been called on this emitter.
       def stopped? : Bool
         @stopped.get
       end
@@ -372,9 +429,27 @@ module Querious
     # Concurrently multiplexes multiple `LiveStream` legs into a single unified
     # `LiveStream`, deduplicating `Schema` frames per table and combining
     # terminal `Complete` statistics for bounded queries.
+    #
+    # ```
+    # leg1 = Querious::LiveFlight::LiveStream.from_frames([
+    #   Querious::LiveFlight::LiveFrame.complete(Querious::LiveFlight::QueryStats.new(rows_returned: 10_i64)),
+    # ])
+    # leg2 = Querious::LiveFlight::LiveStream.from_frames([
+    #   Querious::LiveFlight::LiveFrame.complete(Querious::LiveFlight::QueryStats.new(rows_returned: 20_i64)),
+    # ])
+    # merged = Querious::LiveFlight::StreamMultiplexer.merge_legs([leg1, leg2], live: false)
+    # merged.each(&.release)
+    # ```
     module StreamMultiplexer
       extend self
 
+      # Merges all input `legs` concurrently into one bounded `LiveStream`.
+      #
+      # - Deduplicates `FrameKind::Schema` frames per table.
+      # - Aligns `FrameKind::Heartbeat` watermarks across active legs (emitting
+      #   the monotonic minimum watermark once all active legs report).
+      # - When `live` is `false`, aggregates `FrameKind::Complete` statistics from
+      #   all legs and emits a single combined `Complete` frame once every leg finishes.
       def merge_legs(
         legs : Array(LiveStream),
         live : Bool = false,
@@ -590,7 +665,19 @@ module Querious
     #   oldest frame when capacity is exceeded, and returns the assigned `seq_id`.
     # - `#replay_from(seq)` returns newly retained `LiveFrame`s owned by caller.
     # - `#close` / `#clear` deterministically `#release`s every buffered frame.
+    #
+    # ```
+    # buf = Querious::LiveFlight::LiveReplayBuffer.new(capacity: 128)
+    # f = Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64)
+    # seq = buf.append(f)
+    # f.release
+    #
+    # frames, gap = buf.replay_from(seq - 1)
+    # frames.each(&.release)
+    # buf.close
+    # ```
     class LiveReplayBuffer
+      # Maximum number of retained `LiveFrame`s stored in the ring buffer before eviction.
       getter capacity : Int32
 
       @mutex = Sync::RWLock.new
@@ -600,19 +687,23 @@ module Querious
       @evicted_count : UInt64 = 0_u64
       @closed = Atomic(Bool).new(false)
 
+      # Creates a replay ring buffer holding at most `capacity` frames (must be `>= 1`).
       def initialize(@capacity : Int32 = 1024)
         raise ArgumentError.new("LiveReplayBuffer capacity must be >= 1") if @capacity < 1
         @ring = Deque(LiveFrame).new(@capacity)
       end
 
+      # Returns the number of frames currently buffered in the ring.
       def size : Int32
         @mutex.read { @ring.size }
       end
 
+      # Returns the most recently assigned `seq_id`, or `0_u64` if no frame has been appended.
       def latest_seq_id : UInt64
         @mutex.read { @next_seq > 1_u64 ? @next_seq - 1_u64 : 0_u64 }
       end
 
+      # Returns the oldest `seq_id` still retained in the buffer, or `nil` when empty.
       def oldest_seq_id : UInt64?
         @mutex.read { @ring.first?.try(&.seq_id) }
       end
@@ -783,6 +874,7 @@ module Querious
         end
       end
 
+      # Evicts and deterministically releases all buffered frames and cached schemas.
       def clear : Nil
         frames, schemas = @mutex.write do
           list = @ring.to_a
@@ -795,6 +887,7 @@ module Querious
         schemas.each(&.release)
       end
 
+      # Permanently closes this replay buffer and releases all buffered frames. Idempotent.
       def close : Nil
         return if @closed.swap(true)
         clear
@@ -816,6 +909,7 @@ module Querious
     # hub.close
     # ```
     class ResumableLiveHub
+      # Underlying bounded `LiveReplayBuffer` storing recent published frames.
       getter replay_buffer : LiveReplayBuffer
 
       @mutex = Sync::RWLock.new
@@ -824,6 +918,7 @@ module Querious
       @dropped_frames = Atomic(UInt64).new(0_u64)
       @closed = Atomic(Bool).new(false)
 
+      # Creates a new `ResumableLiveHub` with a replay buffer of `replay_capacity` frames.
       def initialize(replay_capacity : Int32 = 1024)
         @replay_buffer = LiveReplayBuffer.new(replay_capacity)
       end
@@ -904,6 +999,7 @@ module Querious
         end
       end
 
+      # Closes all active subscriber streams and releases the underlying replay buffer. Idempotent.
       def close : Nil
         return if @closed.swap(true)
         subs = @mutex.write do

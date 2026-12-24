@@ -17,60 +17,107 @@ module Querious
     # - `Option<T>` encoded as `u8` (`0 = None`, `1 = Some` followed by `T`)
     # - `String` encoded as `u64` LE byte length followed by UTF-8 bytes
     # - `Vec<T>` encoded as `u64` LE element count followed by elements
+    #
+    # ```
+    # meta = Querious::LiveFlight::FrameMetadata.new(
+    #   kind: Querious::LiveFlight::FrameKind::Heartbeat,
+    #   watermark_ns: 1_000_000_i64,
+    #   seq_id: 42_u64,
+    # )
+    # bytes = Querious::LiveFlight::BincodeCodec.encode(meta)
+    # decoded = Querious::LiveFlight::BincodeCodec.decode(bytes)
+    # decoded.watermark_ns # => 1_000_000_i64
+    # decoded.seq_id       # => 42_u64
+    # ```
     module BincodeCodec
       extend self
 
-      # Rust `SeqlMetadata` variant discriminants (`u32` LE).
-      TAG_SCHEMA    = 0_u32
-      TAG_DATA      = 1_u32
-      TAG_APPEND    = 2_u32
-      TAG_UPDATE    = 3_u32
-      TAG_EXPIRE    = 4_u32
-      TAG_REPLACE   = 5_u32
+      # Rust `SeqlMetadata::Schema` variant discriminant (`u32` LE).
+      TAG_SCHEMA = 0_u32
+      # Rust `SeqlMetadata::Data` variant discriminant (`u32` LE).
+      TAG_DATA = 1_u32
+      # Rust `SeqlMetadata::Append` variant discriminant (`u32` LE).
+      TAG_APPEND = 2_u32
+      # Rust `SeqlMetadata::Update` variant discriminant (`u32` LE).
+      TAG_UPDATE = 3_u32
+      # Rust `SeqlMetadata::Expire` variant discriminant (`u32` LE).
+      TAG_EXPIRE = 4_u32
+      # Rust `SeqlMetadata::Replace` variant discriminant (`u32` LE).
+      TAG_REPLACE = 5_u32
+      # Rust `SeqlMetadata::Heartbeat` variant discriminant (`u32` LE).
       TAG_HEARTBEAT = 6_u32
-      TAG_COMPLETE  = 7_u32
-      TAG_WARNING   = 8_u32
+      # Rust `SeqlMetadata::Complete` variant discriminant (`u32` LE).
+      TAG_COMPLETE = 7_u32
+      # Rust `SeqlMetadata::Warning` variant discriminant (`u32` LE).
+      TAG_WARNING = 8_u32
 
-      # Rust `seql_ast::schema::ResponseShape` discriminants (`u32` LE).
-      SHAPE_TABLE          = 0_u32
-      SHAPE_TIME_SERIES    = 1_u32
-      SHAPE_HEATMAP        = 2_u32
-      SHAPE_TRACE_TREE     = 3_u32
+      # Rust `seql_ast::schema::ResponseShape::Table` discriminant (`u32` LE).
+      SHAPE_TABLE = 0_u32
+      # Rust `seql_ast::schema::ResponseShape::TimeSeries` discriminant (`u32` LE).
+      SHAPE_TIME_SERIES = 1_u32
+      # Rust `seql_ast::schema::ResponseShape::Heatmap` discriminant (`u32` LE).
+      SHAPE_HEATMAP = 2_u32
+      # Rust `seql_ast::schema::ResponseShape::TraceTree` discriminant (`u32` LE).
+      SHAPE_TRACE_TREE = 3_u32
+      # Rust `seql_ast::schema::ResponseShape::TraceTimeline` discriminant (`u32` LE).
       SHAPE_TRACE_TIMELINE = 4_u32
+      # Rust `seql_ast::schema::ResponseShape::PatternGroups` discriminant (`u32` LE).
       SHAPE_PATTERN_GROUPS = 5_u32
-      SHAPE_SCALAR         = 6_u32
+      # Rust `seql_ast::schema::ResponseShape::Scalar` discriminant (`u32` LE).
+      SHAPE_SCALAR = 6_u32
 
-      # Rust `seql_ast::schema::DataType` discriminants (`u32` LE).
-      TYPE_STRING    =  0_u32
-      TYPE_INT64     =  1_u32
-      TYPE_UINT64    =  2_u32
-      TYPE_FLOAT64   =  3_u32
-      TYPE_BOOL      =  4_u32
-      TYPE_TIMESTAMP =  5_u32
-      TYPE_DURATION  =  6_u32
-      TYPE_STATUS    =  7_u32
-      TYPE_SPAN_KIND =  8_u32
-      TYPE_SEVERITY  =  9_u32
-      TYPE_LIST      = 10_u32
-      TYPE_STRUCT    = 11_u32
+      # Rust `seql_ast::schema::DataType::String` discriminant (`u32` LE).
+      TYPE_STRING = 0_u32
+      # Rust `seql_ast::schema::DataType::Int64` discriminant (`u32` LE).
+      TYPE_INT64 = 1_u32
+      # Rust `seql_ast::schema::DataType::UInt64` discriminant (`u32` LE).
+      TYPE_UINT64 = 2_u32
+      # Rust `seql_ast::schema::DataType::Float64` discriminant (`u32` LE).
+      TYPE_FLOAT64 = 3_u32
+      # Rust `seql_ast::schema::DataType::Bool` discriminant (`u32` LE).
+      TYPE_BOOL = 4_u32
+      # Rust `seql_ast::schema::DataType::Timestamp` discriminant (`u32` LE).
+      TYPE_TIMESTAMP = 5_u32
+      # Rust `seql_ast::schema::DataType::Duration` discriminant (`u32` LE).
+      TYPE_DURATION = 6_u32
+      # Rust `seql_ast::schema::DataType::Status` discriminant (`u32` LE).
+      TYPE_STATUS = 7_u32
+      # Rust `seql_ast::schema::DataType::SpanKind` discriminant (`u32` LE).
+      TYPE_SPAN_KIND = 8_u32
+      # Rust `seql_ast::schema::DataType::Severity` discriminant (`u32` LE).
+      TYPE_SEVERITY = 9_u32
+      # Rust `seql_ast::schema::DataType::List` discriminant (`u32` LE).
+      TYPE_LIST = 10_u32
+      # Rust `seql_ast::schema::DataType::Struct` discriminant (`u32` LE).
+      TYPE_STRUCT = 11_u32
 
-      # Rust `seql_ast::schema::ColumnRole` discriminants (`u32` LE).
-      ROLE_GROUP_KEY   = 0_u32
+      # Rust `seql_ast::schema::ColumnRole::GroupKey` discriminant (`u32` LE).
+      ROLE_GROUP_KEY = 0_u32
+      # Rust `seql_ast::schema::ColumnRole::Aggregation` discriminant (`u32` LE).
       ROLE_AGGREGATION = 1_u32
-      ROLE_FIELD       = 2_u32
-      ROLE_COMPUTED    = 3_u32
-      ROLE_NAVIGATION  = 4_u32
+      # Rust `seql_ast::schema::ColumnRole::Field` discriminant (`u32` LE).
+      ROLE_FIELD = 2_u32
+      # Rust `seql_ast::schema::ColumnRole::Computed` discriminant (`u32` LE).
+      ROLE_COMPUTED = 3_u32
+      # Rust `seql_ast::schema::ColumnRole::Navigation` discriminant (`u32` LE).
+      ROLE_NAVIGATION = 4_u32
+      # Rust `seql_ast::schema::ColumnRole::TraceGroup` discriminant (`u32` LE).
       ROLE_TRACE_GROUP = 5_u32
-      ROLE_ROW_ID      = 6_u32
+      # Rust `seql_ast::schema::ColumnRole::RowId` discriminant (`u32` LE).
+      ROLE_ROW_ID = 6_u32
 
+      # Maximum allowed nesting depth for recursive `List` and `Struct` column types.
       MAX_TYPE_DEPTH = 64
 
-      # Optional v2 trailing extension magic ("QLV2") appended AFTER a valid
+      # Optional v2 trailing extension magic (`"QLV2"`) appended AFTER a valid
       # Rust bincode v1 `SeqlMetadata` payload when `seq_id` or rich Querious
-      # column types (Int8/16/32, UInt8/16/32, Float32, Date32, Timestamp/Duration
-      # unit & timezone) need lossless preservation without breaking v1 decoders.
-      V2_MAGIC          = Bytes[0x51_u8, 0x4C_u8, 0x56_u8, 0x32_u8] # "QLV2"
-      V2_FLAG_SEQ_ID    = 0x01_u8
+      # column types (`Int8`/`Int16`/`Int32`, `UInt8`/`UInt16`/`UInt32`, `Float32`,
+      # `Date32`, `Timestamp`/`Duration` unit and timezone) need lossless
+      # preservation without breaking v1 decoders.
+      V2_MAGIC = Bytes[0x51_u8, 0x4C_u8, 0x56_u8, 0x32_u8] # "QLV2"
+      # QLV2 trailer flag bit indicating a trailing `u64` LE `seq_id` cursor is present.
+      V2_FLAG_SEQ_ID = 0x01_u8
+      # QLV2 trailer flag bit indicating canonical column type strings are present.
       V2_FLAG_COL_TYPES = 0x02_u8
 
       # Encodes `FrameMetadata` into exact Rust `bincode` v1 `SeqlMetadata` bytes,

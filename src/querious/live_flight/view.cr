@@ -18,19 +18,37 @@ module Querious
     # Ownership:
     # A `ViewDelta` owns its optional off-GC `@batch`. Call `#release` when the
     # UI consumer is finished applying the delta; `#release` is idempotent.
+    #
+    # ```
+    # delta = Querious::LiveFlight::ViewDelta.new(
+    #   kind: Querious::LiveFlight::ViewDeltaKind::Heartbeat,
+    #   watermark_ns: 1_000_000_i64,
+    # )
+    # delta.release
+    # ```
     class ViewDelta
+      # Semantic UI event kind for this delta.
       getter kind : ViewDeltaKind
+      # Optional logical table identifier for multi-table views.
       getter table : String?
+      # Optional presentation shape carried on `ViewDeltaKind::Ready` deltas.
       getter shape : ResponseShape?
+      # Optional Arrow schema associated with this delta.
       getter schema : Arrow::Schema?
+      # Optional owned off-GC Arrow `RecordBatch` payload.
       getter batch : Arrow::RecordBatch?
+      # Optional row identifier for appended, updated, or expired rows.
       getter row_id : Int64?
+      # Optional event-time watermark in nanoseconds since the Unix epoch.
       getter watermark_ns : Int64?
+      # Optional human-readable message for `Warning` or `Error` deltas.
       getter message : String?
+      # Optional machine-readable warning code for `Warning` deltas.
       getter warning_code : String?
 
       @released = Atomic(Bool).new(false)
 
+      # Creates a `ViewDelta` event with the given `kind` and optional payload fields.
       def initialize(
         @kind : ViewDeltaKind,
         @table : String? = nil,
@@ -44,15 +62,18 @@ module Querious
       )
       end
 
+      # Returns `true` if `#release` has already been called on this delta.
       def released? : Bool
         @released.get
       end
 
+      # Deterministically releases any owned off-GC `RecordBatch`. Idempotent.
       def release : Nil
         return if @released.swap(true)
         @batch.try(&.release)
       end
 
+      # Returns a new `ViewDelta` sharing any underlying off-GC batch buffers via `#retain`.
       def retain : ViewDelta
         raise Error.new("Cannot retain a released ViewDelta") if @released.get
         ViewDelta.new(
@@ -71,7 +92,17 @@ module Querious
 
     # Base strategy transforming a low-level `LiveStream` of `LiveFrame`s into a
     # reactive `Channel(ViewDelta | Nil)` tailored to a UI presentation model.
+    #
+    # ```
+    # class CustomStrategy < Querious::LiveFlight::ViewStrategy
+    #   def transform(stream : Querious::LiveFlight::LiveStream, capacity : Int32 = 16) : Channel(Querious::LiveFlight::ViewDelta | Nil)
+    #     Querious::LiveFlight::TableViewStrategy.new.transform(stream, capacity)
+    #   end
+    # end
+    # ```
     abstract class ViewStrategy
+      # Spawns a transformation pipeline consuming `stream` and emitting UI
+      # `ViewDelta` events onto a bounded channel of size `capacity`.
       abstract def transform(stream : LiveStream, capacity : Int32 = 16) : Channel(ViewDelta | Nil)
     end
 
@@ -94,6 +125,9 @@ module Querious
     # end
     # ```
     class TableViewStrategy < ViewStrategy
+      # Consumes `stream` in a background fiber and emits tabular `ViewDelta`
+      # updates onto a bounded channel of size `capacity`, closing `stream` and
+      # releasing each consumed `LiveFrame` automatically.
       def transform(stream : LiveStream, capacity : Int32 = 16) : Channel(ViewDelta | Nil)
         out_ch = Channel(ViewDelta | Nil).new(capacity)
 

@@ -28,16 +28,27 @@ module Querious
     # coordinator.close
     # ```
     class ClusterQueryCoordinator
+      # Gossip-backed cluster membership registry used to discover live peer nodes.
       getter membership : Cluster::ClusterMembership
+      # Maximum wall-clock timeout applied to connecting and draining bounded remote legs.
       getter leg_timeout : Time::Span
+      # Optional idle timeout applied between frames on live remote legs.
       getter live_idle_timeout : Time::Span?
+      # Pooled Arrow Flight gRPC client used for remote peer fan-out legs.
       getter client_pool : Arrow::Flight::FlightClientPool
+      # Default tenant identifier propagated via `x-tenant-id` on remote legs.
       getter tenant_id : String?
+      # Default bearer token propagated via `authorization` on remote legs.
       getter auth_token : String?
+      # Default custom HTTP/2 headers propagated on every remote leg.
       getter headers : Hash(String, String)
 
       @owns_pool : Bool
 
+      # Creates a `ClusterQueryCoordinator` backed by `membership`.
+      #
+      # When `client_pool` is omitted, an internal `Arrow::Flight::FlightClientPool`
+      # is allocated and owned by this coordinator (closed by `#close`).
       def initialize(
         @membership : Cluster::ClusterMembership,
         @leg_timeout : Time::Span = 30.seconds,
@@ -62,6 +73,7 @@ module Querious
         end
       end
 
+      # Closes the underlying `client_pool` if it was created by this coordinator.
       def close : Nil
         @client_pool.close if @owns_pool
       end
@@ -225,6 +237,25 @@ module Querious
         end
       end
 
+      # Executes a generalized scatter-gather across an optional `local_cold` leg,
+      # the `local_hot` leg, and each peer leg produced by `remote_hot`, merging
+      # all resulting streams via `StreamMultiplexer.merge_legs`.
+      #
+      # Remote peer errors and timeouts are converted into non-fatal
+      # `FrameKind::Warning` (`"peer_unavailable"`) frames so healthy peers still
+      # return partial results.
+      #
+      # ```
+      # stream = coordinator.scatter_gather(
+      #   live: false,
+      #   local_cold: nil,
+      #   local_hot: -> { Querious::LiveFlight::LiveStream.from_frames([Querious::LiveFlight::LiveFrame.complete]) },
+      #   remote_hot: ->(peer : Querious::Cluster::PeerInfo) {
+      #     coordinator.remote_flight_leg(peer, Arrow::Flight::Ticket.new("sql:SELECT 1"))
+      #   },
+      # )
+      # stream.each(&.release)
+      # ```
       def scatter_gather(
         live : Bool,
         local_cold : Proc(LiveStream)?,

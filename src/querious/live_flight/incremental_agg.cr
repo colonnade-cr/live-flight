@@ -14,13 +14,27 @@ module Querious
     end
 
     # Specification for a single incrementally maintained aggregate column.
+    #
+    # ```
+    # specs = [
+    #   Querious::LiveFlight::LiveAggSpec.count_all("total_rows"),
+    #   Querious::LiveFlight::LiveAggSpec.sum("bytes", "total_bytes"),
+    #   Querious::LiveFlight::LiveAggSpec.avg("latency_ms", "avg_latency"),
+    # ]
+    # ```
     struct LiveAggSpec
+      # Aggregate function maintained for this column (`COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, or `AVG`).
       getter func : LiveAggFunc
+      # Name of the input column aggregated by `#func`, or `nil` for `LiveAggFunc::CountAll`.
       getter input_column : String?
+      # Output column alias in `IncrementalLiveAggregator#output_schema`.
       getter alias_name : String
+      # Explicit output Arrow data type override, or `nil` to infer from the input schema.
       getter output_type : Arrow::DataType?
+      # Optional companion count column name used to seed `LiveAggFunc::Avg` from snapshot batches.
       getter snapshot_count_column : String?
 
+      # Creates an aggregate column specification for `func` over `input_column`.
       def initialize(
         @func : LiveAggFunc,
         @input_column : String? = nil,
@@ -31,26 +45,33 @@ module Querious
         @alias_name = alias_name || default_alias
       end
 
+      # Builds a `COUNT(*)` aggregate specification outputting `Int64`.
       def self.count_all(alias_name : String = "count") : LiveAggSpec
         new(LiveAggFunc::CountAll, nil, alias_name, Arrow::DataType.int64)
       end
 
+      # Builds a `COUNT(column)` non-null aggregate specification outputting `Int64`.
       def self.count(column : String, alias_name : String? = nil) : LiveAggSpec
         new(LiveAggFunc::Count, column, alias_name || "count(#{column})", Arrow::DataType.int64)
       end
 
+      # Builds a `SUM(column)` aggregate specification.
       def self.sum(column : String, alias_name : String? = nil) : LiveAggSpec
         new(LiveAggFunc::Sum, column, alias_name || "sum(#{column})")
       end
 
+      # Builds a `MIN(column)` aggregate specification.
       def self.min(column : String, alias_name : String? = nil) : LiveAggSpec
         new(LiveAggFunc::Min, column, alias_name || "min(#{column})")
       end
 
+      # Builds a `MAX(column)` aggregate specification.
       def self.max(column : String, alias_name : String? = nil) : LiveAggSpec
         new(LiveAggFunc::Max, column, alias_name || "max(#{column})")
       end
 
+      # Builds an `AVG(column)` aggregate specification outputting `Float64`,
+      # optionally naming the `snapshot_count_column` used when seeding from snapshots.
       def self.avg(
         column : String,
         alias_name : String? = nil,
@@ -65,6 +86,8 @@ module Querious
         )
       end
 
+      # Resolves the concrete output `Arrow::DataType` for this specification
+      # against `input_schema`.
       def resolved_output_type(input_schema : Arrow::Schema) : Arrow::DataType
         if ot = @output_type
           return ot
@@ -136,21 +159,26 @@ module Querious
       # Canonicalized Float64 key wrapper so all `NaN` values coalesce into a
       # single group and `-0.0` equals `+0.0`.
       struct CanonicalFloat64
+        # Canonicalized `Float64` scalar value (`-0.0` normalized to `0.0`).
         getter value : Float64
 
+        # Wraps `v`, normalizing `-0.0` to `+0.0` and all `NaN` payloads to a single canonical `NaN`.
         def initialize(v : Float64)
           @value = v.nan? ? Float64::NAN : (v == 0.0 ? 0.0 : v)
         end
 
+        # Returns the canonical IEEE-754 `UInt64` bit pattern used for equality and hashing.
         @[AlwaysInline]
         def bits : UInt64
           @value.nan? ? 0x7ff8_0000_0000_0000_u64 : @value.unsafe_as(UInt64)
         end
 
+        # Compares two canonicalized `Float64` keys by their canonical bit representation.
         def ==(other : self) : Bool
           bits == other.bits
         end
 
+        # Hashes the canonical IEEE-754 bit pattern into `hasher`.
         def hash(hasher)
           bits.hash(hasher)
         end
@@ -159,26 +187,32 @@ module Querious
       # Canonicalized Float32 key wrapper so all `NaN` values coalesce into a
       # single group and `-0.0f` equals `+0.0f`.
       struct CanonicalFloat32
+        # Canonicalized `Float32` scalar value (`-0.0_f32` normalized to `0.0_f32`).
         getter value : Float32
 
+        # Wraps `v`, normalizing `-0.0_f32` to `+0.0_f32` and all `NaN` payloads to a single canonical `NaN`.
         def initialize(v : Float32)
           @value = v.nan? ? Float32::NAN : (v == 0.0_f32 ? 0.0_f32 : v)
         end
 
+        # Returns the canonical IEEE-754 `UInt32` bit pattern used for equality and hashing.
         @[AlwaysInline]
         def bits : UInt32
           @value.nan? ? 0x7fc0_0000_u32 : @value.unsafe_as(UInt32)
         end
 
+        # Compares two canonicalized `Float32` keys by their canonical bit representation.
         def ==(other : self) : Bool
           bits == other.bits
         end
 
+        # Hashes the canonical IEEE-754 bit pattern into `hasher`.
         def hash(hasher)
           bits.hash(hasher)
         end
       end
 
+      # Scalar union representing a single group-by key value inside the state table.
       alias KeyScalar = Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | CanonicalFloat64 | CanonicalFloat32 | String | Bool | Nil
 
       private alias AggVal = Int64 | UInt64 | Float64 | String | Nil
@@ -223,12 +257,19 @@ module Querious
         end
       end
 
+      # Schema of incoming raw delta batches folded via `#fold_batch` and `#retract_batch`.
       getter input_schema : Arrow::Schema
+      # Names of grouping key columns from `#input_schema`.
       getter group_columns : Array(String)
+      # Ordered list of incrementally maintained aggregate column specifications.
       getter agg_specs : Array(LiveAggSpec)
+      # Schema of materialized `Replace` and `#snapshot_batch` output batches.
       getter output_schema : Arrow::Schema
+      # Minimum interval between debounced `FrameKind::Replace` emissions in `#run`.
       getter debounce_interval : Time::Span
+      # Arrow memory pool used to allocate materialized output batches.
       getter pool : Arrow::MemoryPool
+      # Optional hard cap on distinct groups tracked before oldest-group eviction.
       getter max_groups : Int32?
 
       @mutex = Sync::Mutex.new
@@ -243,6 +284,8 @@ module Querious
       @replace_frames_emitted = Atomic(Int64).new(0_i64)
       @groups_evicted = Atomic(Int64).new(0_i64)
 
+      # Creates a new `IncrementalLiveAggregator` for `input_schema`, grouping by
+      # `group_columns` and maintaining `agg_specs`.
       def initialize(
         @input_schema : Arrow::Schema,
         @group_columns : Array(String),
@@ -276,30 +319,37 @@ module Querious
         @output_schema = Arrow::Schema.new(out_fields)
       end
 
+      # Total number of initial snapshot seed operations executed.
       def snapshot_runs : Int64
         @snapshot_runs.get
       end
 
+      # Total number of individual delta rows folded or retracted.
       def deltas_folded : Int64
         @deltas_folded.get
       end
 
+      # Total number of delta `RecordBatch` instances folded via `#fold_batch`.
       def delta_batches_folded : Int64
         @delta_batches_folded.get
       end
 
+      # Total number of debounced `FrameKind::Replace` frames emitted by `#run`.
       def replace_frames_emitted : Int64
         @replace_frames_emitted.get
       end
 
+      # Total number of groups evicted due to the `#max_groups` cap.
       def groups_evicted : Int64
         @groups_evicted.get
       end
 
+      # Current number of distinct groups maintained in memory.
       def group_count : Int32
         @mutex.synchronize { @groups.size }
       end
 
+      # Clears all accumulated group states and tracked row-ID mappings.
       def reset : Nil
         @mutex.synchronize do
           @groups.clear

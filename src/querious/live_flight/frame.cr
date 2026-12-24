@@ -29,13 +29,26 @@ module Querious
     end
 
     # Column presentation descriptor embedded in `Schema` frame metadata.
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    #   Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: false),
+    # ])
+    # cols = Querious::LiveFlight::ColumnDef.from_schema(schema, role: "field")
+    # cols.map(&.name) # => ["service", "latency_ms"]
+    # ```
     struct ColumnDef
       include JSON::Serializable
 
+      # Column name matching the corresponding `Arrow::Field#name`.
       getter name : String
+      # String representation of the column's Arrow or SeQL data type.
       getter data_type : String
+      # Semantic presentation role (e.g. `"data"`, `"field"`, `"group_key"`, `"aggregation"`).
       getter role : String = "data"
 
+      # Creates a new column descriptor with the given `name`, `data_type`, and presentation `role`.
       def initialize(
         @name : String,
         @data_type : String,
@@ -43,6 +56,8 @@ module Querious
       )
       end
 
+      # Builds an array of `ColumnDef` descriptors from every field in `schema`
+      # using the specified default `role`.
       def self.from_schema(schema : Arrow::Schema, role : String = "data") : Array(ColumnDef)
         schema.fields.map do |field|
           new(field.name, field.data_type.to_s, role)
@@ -51,15 +66,32 @@ module Querious
     end
 
     # Execution summary statistics carried in `Complete` frame metadata.
+    #
+    # ```
+    # stats = Querious::LiveFlight::QueryStats.new(
+    #   rows_returned: 250_i64,
+    #   execution_time_us: 12_500_i64,
+    #   rows_scanned: 10_000_i64,
+    #   bytes_read: 65_536_i64,
+    # )
+    # frame = Querious::LiveFlight::LiveFrame.complete(stats)
+    # frame.release
+    # ```
     struct QueryStats
       include JSON::Serializable
 
+      # Total number of result rows emitted across the query.
       getter rows_returned : Int64 = 0_i64
+      # Total wall-clock execution duration in microseconds.
       getter execution_time_us : Int64 = 0_i64
+      # Number of warning frames emitted during query execution.
       getter warning_count : Int64 = 0_i64
+      # Total input rows scanned by storage and execution operators.
       getter rows_scanned : Int64 = 0_i64
+      # Total input bytes read from hot memory or cold object storage.
       getter bytes_read : Int64 = 0_i64
 
+      # Creates a new `QueryStats` summary with optional execution counters.
       def initialize(
         @rows_returned : Int64 = 0_i64,
         @execution_time_us : Int64 = 0_i64,
@@ -71,31 +103,54 @@ module Querious
     end
 
     # JSON-serializable frame envelope stored in `Arrow::Flight::FlightData#app_metadata`.
+    #
+    # ```
+    # meta = Querious::LiveFlight::FrameMetadata.new(
+    #   kind: Querious::LiveFlight::FrameKind::Heartbeat,
+    #   table: "logs",
+    #   watermark_ns: 1_700_000_000_000_000_000_i64,
+    # ).with_seq_id(7_u64)
+    # bytes = meta.to_json_bytes
+    # roundtripped = Querious::LiveFlight::FrameMetadata.from_json_bytes(bytes)
+    # roundtripped.seq_id # => 7_u64
+    # ```
     struct FrameMetadata
       include JSON::Serializable
 
+      # Frame discriminator identifying the semantic payload of this frame.
       getter kind : FrameKind
+      # Optional logical table or stream identifier for multi-table responses.
       @[JSON::Field(emit_null: false)]
       getter table : String? = nil
+      # Optional presentation shape carried on `FrameKind::Schema` frames.
       @[JSON::Field(emit_null: false)]
       getter shape : ResponseShape? = nil
+      # Optional column presentation descriptors carried on `FrameKind::Schema` frames.
       @[JSON::Field(emit_null: false)]
       getter columns : Array(ColumnDef)? = nil
+      # Optional event-time watermark in nanoseconds since the Unix epoch.
       @[JSON::Field(emit_null: false)]
       getter watermark_ns : Int64? = nil
+      # Optional starting row identifier for `FrameKind::Data` or `FrameKind::Append` batches.
       @[JSON::Field(emit_null: false)]
       getter start_row_id : Int64? = nil
+      # Optional target row identifier for `FrameKind::Update` or `FrameKind::Expire` frames.
       @[JSON::Field(emit_null: false)]
       getter row_id : Int64? = nil
+      # Optional machine-readable warning code carried on `FrameKind::Warning` frames.
       @[JSON::Field(emit_null: false)]
       getter warning_code : String? = nil
+      # Optional human-readable warning message carried on `FrameKind::Warning` frames.
       @[JSON::Field(emit_null: false)]
       getter warning_message : String? = nil
+      # Optional terminal execution statistics carried on `FrameKind::Complete` frames.
       @[JSON::Field(emit_null: false)]
       getter stats : QueryStats? = nil
+      # Optional monotonically increasing replay sequence cursor.
       @[JSON::Field(emit_null: false)]
       getter seq_id : UInt64? = nil
 
+      # Creates a `FrameMetadata` envelope for the given `kind` and optional fields.
       def initialize(
         @kind : FrameKind,
         @table : String? = nil,
@@ -111,6 +166,7 @@ module Querious
       )
       end
 
+      # Returns a copy of this metadata with `seq_id` set to the given replay cursor.
       def with_seq_id(seq_id : UInt64) : FrameMetadata
         FrameMetadata.new(
           kind: @kind,
@@ -127,10 +183,12 @@ module Querious
         )
       end
 
+      # Serializes this metadata envelope to UTF-8 JSON bytes.
       def to_json_bytes : Bytes
         to_json.to_slice
       end
 
+      # Deserializes a `FrameMetadata` envelope from UTF-8 JSON `bytes`.
       def self.from_json_bytes(bytes : Bytes) : FrameMetadata
         from_json(String.new(bytes))
       end
@@ -151,12 +209,16 @@ module Querious
     # frame.release
     # ```
     class LiveFrame
+      # Envelope metadata describing the frame kind, table, watermarks, and sequence cursor.
       getter metadata : FrameMetadata
+      # Optional Arrow schema associated with `Schema` or batch-bearing frames.
       getter schema : Arrow::Schema?
+      # Optional owned off-GC Arrow `RecordBatch` payload.
       getter batch : Arrow::RecordBatch?
 
       @released = Atomic(Bool).new(false)
 
+      # Creates a `LiveFrame` from its `metadata` and optional Arrow `schema` and `batch`.
       def initialize(
         @metadata : FrameMetadata,
         @schema : Arrow::Schema? = nil,
@@ -164,14 +226,17 @@ module Querious
       )
       end
 
+      # Returns the `FrameKind` discriminator from `#metadata`.
       def kind : FrameKind
         @metadata.kind
       end
 
+      # Returns the optional table name from `#metadata`.
       def table : String?
         @metadata.table
       end
 
+      # Returns the optional replay sequence cursor from `#metadata`.
       def seq_id : UInt64?
         @metadata.seq_id
       end
@@ -188,11 +253,12 @@ module Querious
         LiveFrame.new(@metadata.with_seq_id(seq_id), @schema, @batch.try(&.retain))
       end
 
+      # Returns `true` if `#release` has already been called on this frame.
       def released? : Bool
         @released.get
       end
 
-      # Convenience constructors for each `FrameKind`.
+      # Builds a `FrameKind::Schema` frame announcing `schema` and its presentation `shape`.
       def self.schema(
         schema : Arrow::Schema,
         shape : ResponseShape = ResponseShape::Table,
@@ -212,6 +278,7 @@ module Querious
         new(meta, schema: schema)
       end
 
+      # Builds a `FrameKind::Data` frame carrying an initial result `batch`.
       def self.data(
         batch : Arrow::RecordBatch,
         table : String? = nil,
@@ -229,6 +296,7 @@ module Querious
         new(meta, schema: batch.schema, batch: batch)
       end
 
+      # Builds a `FrameKind::Append` frame carrying newly arrived live rows in `batch`.
       def self.append(
         batch : Arrow::RecordBatch,
         table : String? = nil,
@@ -246,6 +314,7 @@ module Querious
         new(meta, schema: batch.schema, batch: batch)
       end
 
+      # Builds a `FrameKind::Update` frame replacing row(s) starting at `row_id` with `batch`.
       def self.update(
         batch : Arrow::RecordBatch,
         row_id : Int64? = nil,
@@ -263,6 +332,7 @@ module Querious
         new(meta, schema: batch.schema, batch: batch)
       end
 
+      # Builds a `FrameKind::Expire` frame retracting the previously emitted `row_id`.
       def self.expire(
         row_id : Int64,
         table : String? = nil,
@@ -279,6 +349,7 @@ module Querious
         new(meta)
       end
 
+      # Builds a `FrameKind::Replace` frame replacing the entire materialized table with `batch`.
       def self.replace(
         batch : Arrow::RecordBatch,
         table : String? = nil,
@@ -294,6 +365,7 @@ module Querious
         new(meta, schema: batch.schema, batch: batch)
       end
 
+      # Builds a `FrameKind::Heartbeat` frame advertising progress up to `watermark_ns`.
       def self.heartbeat(
         watermark_ns : Int64,
         table : String? = nil,
@@ -308,6 +380,7 @@ module Querious
         new(meta)
       end
 
+      # Builds a `FrameKind::Warning` frame carrying a non-fatal warning `code` and `message`.
       def self.warning(
         code : String,
         message : String,
@@ -324,6 +397,7 @@ module Querious
         new(meta)
       end
 
+      # Builds a terminal `FrameKind::Complete` frame carrying execution `stats`.
       def self.complete(
         stats : QueryStats = QueryStats.new,
         table : String? = nil,
@@ -476,20 +550,40 @@ module Querious
     # message — eliminating repeated schema serialization overhead on high-rate
     # live streams while remaining compatible with both `WireFormat::Json` and
     # `WireFormat::Bincode`.
+    #
+    # ```
+    # encoder = Querious::LiveFlight::LiveStreamEncoder.new
+    # decoder = Querious::LiveFlight::LiveStreamDecoder.new
+    #
+    # fd1 = encoder.encode(Querious::LiveFlight::LiveFrame.schema(schema))
+    # f1 = decoder.decode(fd1)
+    # f1.release
+    #
+    # fd2 = encoder.encode(Querious::LiveFlight::LiveFrame.append(batch))
+    # f2 = decoder.decode(fd2)
+    # f2.release
+    # ```
     class LiveStreamEncoder
       @sent_schemas = {} of String? => Arrow::Schema
 
+      # Creates a new encoder with an empty sent-schema cache.
       def initialize
       end
 
+      # Clears all cached per-table schemas so the next frame for each table
+      # re-emits its Arrow IPC `Schema` message.
       def reset : Nil
         @sent_schemas.clear
       end
 
+      # Returns `true` if a schema has already been encoded for `table`.
       def schema_sent?(table : String? = nil) : Bool
         @sent_schemas.has_key?(table)
       end
 
+      # Encodes `frame` into a `Arrow::Flight::FlightData` message, omitting the
+      # Arrow IPC `Schema` FlatBuffer when the same schema was already sent for
+      # `frame.table`.
       def encode(
         frame : LiveFrame,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -535,20 +629,33 @@ module Querious
 
     # Stateful schema-once streaming decoder pairing with `LiveStreamEncoder`
     # (and also accepting self-contained full-stream `FlightData` frames).
+    #
+    # ```
+    # decoder = Querious::LiveFlight::LiveStreamDecoder.new
+    # frame = decoder.decode(flight_data)
+    # puts decoder.known_schema(frame.table)
+    # frame.release
+    # ```
     class LiveStreamDecoder
       @known_schemas = {} of String? => Arrow::Schema
 
+      # Creates a new decoder with an empty per-table schema cache.
       def initialize
       end
 
+      # Clears all cached per-table schemas learned from previous frames.
       def reset : Nil
         @known_schemas.clear
       end
 
+      # Returns the last decoded `Arrow::Schema` cached for `table`, or `nil` if unseen.
       def known_schema(table : String? = nil) : Arrow::Schema?
         @known_schemas[table]?
       end
 
+      # Decodes a `Arrow::Flight::FlightData` message into a `LiveFrame`, using
+      # `pool` for any decoded `RecordBatch` buffers and updating the cached
+      # schema whenever an Arrow IPC `Schema` or bincode `Schema` frame arrives.
       def decode(
         fd : Arrow::Flight::FlightData,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
