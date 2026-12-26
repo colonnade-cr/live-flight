@@ -14,10 +14,10 @@ license: MIT
 dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
-    branch: main
+    version: ~> 1.0.0
   arrow-ipc:
     github: arrow-cr/arrow-ipc
-    branch: main
+    version: ~> 1.0.0
   querious-cluster:
     github: querious-cr/cluster
     branch: main
