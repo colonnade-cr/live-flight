@@ -2,7 +2,7 @@ require "sync"
 require "wait_group"
 require "./frame"
 
-module Querious
+module Colonnade
   module LiveFlight
     # Thread-safe single-slot pending warning shared between `LiveStreamSender`
     # and `LiveStream` so a non-blocking publisher (e.g. `ResumableLiveHub`) can
@@ -43,8 +43,8 @@ module Querious
     # channel with automatic backpressure and leak-free early cancellation.
     #
     # ```
-    # sender, stream = Querious::LiveFlight::LiveStream.pipe(capacity: 8)
-    # sender.send(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # sender, stream = Colonnade::LiveFlight::LiveStream.pipe(capacity: 8)
+    # sender.send(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
     # sender.finish
     # stream.each(&.release)
     # ```
@@ -138,9 +138,9 @@ module Querious
     # `CancellationToken` and zero-leak cleanup on `#close`.
     #
     # ```
-    # stream = Querious::LiveFlight::LiveStream.spawn(capacity: 4) do |sender|
-    #   sender.send(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
-    #   sender.send(Querious::LiveFlight::LiveFrame.complete)
+    # stream = Colonnade::LiveFlight::LiveStream.spawn(capacity: 4) do |sender|
+    #   sender.send(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    #   sender.send(Colonnade::LiveFlight::LiveFrame.complete)
     # end
     # stream.each do |frame|
     #   puts frame.kind
@@ -334,8 +334,8 @@ module Querious
     # explicitly stopped or the target `LiveStreamSender` is cancelled/closed.
     #
     # ```
-    # sender, stream = Querious::LiveFlight::LiveStream.pipe
-    # emitter = Querious::LiveFlight::HeartbeatEmitter.new(
+    # sender, stream = Colonnade::LiveFlight::LiveStream.pipe
+    # emitter = Colonnade::LiveFlight::HeartbeatEmitter.new(
     #   sender,
     #   interval: 500.milliseconds,
     #   initial_watermark_ns: 1_000_i64,
@@ -431,13 +431,13 @@ module Querious
     # terminal `Complete` statistics for bounded queries.
     #
     # ```
-    # leg1 = Querious::LiveFlight::LiveStream.from_frames([
-    #   Querious::LiveFlight::LiveFrame.complete(Querious::LiveFlight::QueryStats.new(rows_returned: 10_i64)),
+    # leg1 = Colonnade::LiveFlight::LiveStream.from_frames([
+    #   Colonnade::LiveFlight::LiveFrame.complete(Colonnade::LiveFlight::QueryStats.new(rows_returned: 10_i64)),
     # ])
-    # leg2 = Querious::LiveFlight::LiveStream.from_frames([
-    #   Querious::LiveFlight::LiveFrame.complete(Querious::LiveFlight::QueryStats.new(rows_returned: 20_i64)),
+    # leg2 = Colonnade::LiveFlight::LiveStream.from_frames([
+    #   Colonnade::LiveFlight::LiveFrame.complete(Colonnade::LiveFlight::QueryStats.new(rows_returned: 20_i64)),
     # ])
-    # merged = Querious::LiveFlight::StreamMultiplexer.merge_legs([leg1, leg2], live: false)
+    # merged = Colonnade::LiveFlight::StreamMultiplexer.merge_legs([leg1, leg2], live: false)
     # merged.each(&.release)
     # ```
     module StreamMultiplexer
@@ -667,8 +667,8 @@ module Querious
     # - `#close` / `#clear` deterministically `#release`s every buffered frame.
     #
     # ```
-    # buf = Querious::LiveFlight::LiveReplayBuffer.new(capacity: 128)
-    # f = Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64)
+    # buf = Colonnade::LiveFlight::LiveReplayBuffer.new(capacity: 128)
+    # f = Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64)
     # seq = buf.append(f)
     # f.release
     #
@@ -899,8 +899,8 @@ module Querious
     # receive missed frames seamlessly followed by live updates.
     #
     # ```
-    # hub = Querious::LiveFlight::ResumableLiveHub.new(replay_capacity: 256)
-    # seq = hub.publish(Querious::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # hub = Colonnade::LiveFlight::ResumableLiveHub.new(replay_capacity: 256)
+    # seq = hub.publish(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
     # stream = hub.subscribe(resume_from_seq: seq - 1)
     # if frame = stream.next_frame
     #   frame.release

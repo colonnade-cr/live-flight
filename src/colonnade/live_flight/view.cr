@@ -1,6 +1,6 @@
 require "./stream"
 
-module Querious
+module Colonnade
   module LiveFlight
     # Reactive UI delta event kinds for desktop and cross-platform clients.
     enum ViewDeltaKind
@@ -20,8 +20,8 @@ module Querious
     # UI consumer is finished applying the delta; `#release` is idempotent.
     #
     # ```
-    # delta = Querious::LiveFlight::ViewDelta.new(
-    #   kind: Querious::LiveFlight::ViewDeltaKind::Heartbeat,
+    # delta = Colonnade::LiveFlight::ViewDelta.new(
+    #   kind: Colonnade::LiveFlight::ViewDeltaKind::Heartbeat,
     #   watermark_ns: 1_000_000_i64,
     # )
     # delta.release
@@ -94,9 +94,9 @@ module Querious
     # reactive `Channel(ViewDelta | Nil)` tailored to a UI presentation model.
     #
     # ```
-    # class CustomStrategy < Querious::LiveFlight::ViewStrategy
-    #   def transform(stream : Querious::LiveFlight::LiveStream, capacity : Int32 = 16) : Channel(Querious::LiveFlight::ViewDelta | Nil)
-    #     Querious::LiveFlight::TableViewStrategy.new.transform(stream, capacity)
+    # class CustomStrategy < Colonnade::LiveFlight::ViewStrategy
+    #   def transform(stream : Colonnade::LiveFlight::LiveStream, capacity : Int32 = 16) : Channel(Colonnade::LiveFlight::ViewDelta | Nil)
+    #     Colonnade::LiveFlight::TableViewStrategy.new.transform(stream, capacity)
     #   end
     # end
     # ```
@@ -117,7 +117,7 @@ module Querious
     # - `Complete`         -> absorbed (channel closes cleanly)
     #
     # ```
-    # strategy = Querious::LiveFlight::TableViewStrategy.new
+    # strategy = Colonnade::LiveFlight::TableViewStrategy.new
     # deltas = strategy.transform(live_stream)
     # while delta = deltas.receive?
     #   puts delta.kind

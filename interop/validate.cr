@@ -1,8 +1,8 @@
 require "json"
-require "../src/querious-live-flight"
+require "../src/colonnade-live-flight"
 
-include Querious
-include Querious::LiveFlight
+include Colonnade
+include Colonnade::LiveFlight
 alias Flight = Arrow::Flight
 
 # ---------------------------------------------------------------------------
@@ -455,7 +455,7 @@ end
 # Main Live Reactive Differential Oracle Over gRPC Arrow Flight
 # ---------------------------------------------------------------------------
 
-puts "=== querious-live-flight Reactive Differential Oracle Over gRPC Flight ==="
+puts "=== colonnade-live-flight Reactive Differential Oracle Over gRPC Flight ==="
 
 server_pool = Arrow::MemoryPool.new
 client_pool = Arrow::MemoryPool.new
@@ -921,4 +921,4 @@ assert_true(server_pool.used_bytes == 0_i64, "Memory leak in server_pool: #{serv
 assert_true(client_pool.used_bytes == 0_i64, "Memory leak in client_pool: #{client_pool.used_bytes} bytes!")
 assert_true(oracle_pool.used_bytes == 0_i64, "Memory leak in oracle_pool: #{oracle_pool.used_bytes} bytes!")
 
-puts "=== PASS: querious-live-flight (40 reactive steps + 2 disconnect/replays over gRPC Flight JSON+Bincode, 0 MemoryPool leaks) ==="
+puts "=== PASS: colonnade-live-flight (40 reactive steps + 2 disconnect/replays over gRPC Flight JSON+Bincode, 0 MemoryPool leaks) ==="
