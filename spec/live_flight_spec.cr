@@ -1,12 +1,12 @@
 require "./spec_helper"
 
-include Querious
-include Querious::LiveFlight
+include Colonnade
+include Colonnade::LiveFlight
 
 private class TestLivePeerFlightService
   include Arrow::Flight::FlightService
 
-  def initialize(@session : Querious::Session)
+  def initialize(@session : Colonnade::Session)
   end
 
   def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
@@ -39,7 +39,7 @@ private class TestLivePeerFlightService
   end
 end
 
-describe Querious::LiveFlight do
+describe Colonnade::LiveFlight do
   describe "LiveFrame <-> Arrow::Flight::FlightData Arrow IPC wire round-trip" do
     it "round-trips Schema, Data, Append, Update, Expire, Replace, Heartbeat, Warning, and Complete frames for primary and auxiliary tables" do
       with_checked_pool do |pool|
@@ -470,11 +470,11 @@ describe Querious::LiveFlight do
       BincodeCodec.warning_code_to_u32(nil).should eq(1_u32)
       BincodeCodec.u32_to_warning_code(42_u32).should eq("42")
 
-      # Truncated / invalid payloads raise Querious::Error cleanly
-      expect_raises(Querious::Error) { BincodeCodec.decode(Bytes.empty) }
-      expect_raises(Querious::Error) { BincodeCodec.decode(Bytes[0x99, 0x00, 0x00, 0x00]) }
-      expect_raises(Querious::Error) { BincodeCodec.decode(Bytes[0x01, 0x00, 0x00, 0x00, 0x02]) }
-      expect_raises(Querious::Error) { BincodeCodec.decode(Bytes[0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) }
+      # Truncated / invalid payloads raise Colonnade::Error cleanly
+      expect_raises(Colonnade::Error) { BincodeCodec.decode(Bytes.empty) }
+      expect_raises(Colonnade::Error) { BincodeCodec.decode(Bytes[0x99, 0x00, 0x00, 0x00]) }
+      expect_raises(Colonnade::Error) { BincodeCodec.decode(Bytes[0x01, 0x00, 0x00, 0x00, 0x02]) }
+      expect_raises(Colonnade::Error) { BincodeCodec.decode(Bytes[0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) }
     end
 
     it "round-trips all 9 LiveFrame variants via WireFormat::Bincode and auto-detects in LiveFrame.from_flight_data with zero leaks" do

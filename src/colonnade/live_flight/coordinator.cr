@@ -1,8 +1,8 @@
 require "sync"
-require "querious-cluster"
+require "colonnade-cluster"
 require "./stream"
 
-module Querious
+module Colonnade
   module LiveFlight
     # Generalized scatter-gather query coordinator running across a gossip-backed
     # `Cluster::ClusterMembership`.
@@ -20,7 +20,7 @@ module Querious
     # - Merges all legs via `StreamMultiplexer.merge_legs`
     #
     # ```
-    # coordinator = Querious::LiveFlight::ClusterQueryCoordinator.new(membership, leg_timeout: 15.seconds)
+    # coordinator = Colonnade::LiveFlight::ClusterQueryCoordinator.new(membership, leg_timeout: 15.seconds)
     # stream = coordinator.scatter_gather_flight(Arrow::Flight::Ticket.new("sql:SELECT 1"))
     # while frame = stream.next_frame
     #   frame.release
@@ -249,8 +249,8 @@ module Querious
       # stream = coordinator.scatter_gather(
       #   live: false,
       #   local_cold: nil,
-      #   local_hot: -> { Querious::LiveFlight::LiveStream.from_frames([Querious::LiveFlight::LiveFrame.complete]) },
-      #   remote_hot: ->(peer : Querious::Cluster::PeerInfo) {
+      #   local_hot: -> { Colonnade::LiveFlight::LiveStream.from_frames([Colonnade::LiveFlight::LiveFrame.complete]) },
+      #   remote_hot: ->(peer : Colonnade::Cluster::PeerInfo) {
       #     coordinator.remote_flight_leg(peer, Arrow::Flight::Ticket.new("sql:SELECT 1"))
       #   },
       # )

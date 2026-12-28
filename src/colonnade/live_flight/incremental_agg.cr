@@ -1,7 +1,7 @@
 require "sync"
 require "./stream"
 
-module Querious
+module Colonnade
   module LiveFlight
     # Aggregate functions maintained incrementally by `IncrementalLiveAggregator`.
     enum LiveAggFunc : UInt8
@@ -17,9 +17,9 @@ module Querious
     #
     # ```
     # specs = [
-    #   Querious::LiveFlight::LiveAggSpec.count_all("total_rows"),
-    #   Querious::LiveFlight::LiveAggSpec.sum("bytes", "total_bytes"),
-    #   Querious::LiveFlight::LiveAggSpec.avg("latency_ms", "avg_latency"),
+    #   Colonnade::LiveFlight::LiveAggSpec.count_all("total_rows"),
+    #   Colonnade::LiveFlight::LiveAggSpec.sum("bytes", "total_bytes"),
+    #   Colonnade::LiveFlight::LiveAggSpec.avg("latency_ms", "avg_latency"),
     # ]
     # ```
     struct LiveAggSpec
@@ -145,10 +145,10 @@ module Querious
     #
     # ```
     # specs = [
-    #   Querious::LiveFlight::LiveAggSpec.count_all("cnt"),
-    #   Querious::LiveFlight::LiveAggSpec.sum("value", "total"),
+    #   Colonnade::LiveFlight::LiveAggSpec.count_all("cnt"),
+    #   Colonnade::LiveFlight::LiveAggSpec.sum("value", "total"),
     # ]
-    # agg = Querious::LiveFlight::IncrementalLiveAggregator.new(
+    # agg = Colonnade::LiveFlight::IncrementalLiveAggregator.new(
     #   input_schema,
     #   group_columns: ["service"],
     #   agg_specs: specs,

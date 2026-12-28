@@ -1,4 +1,4 @@
-name: querious-live-flight
+name: colonnade-live-flight
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Reactive LiveFrame streaming protocol over Arrow Flight (Schema, Data, Append, Update, Expire, Replace,
-  Heartbeat, Warning, Complete), stream leg multiplexing, UI ViewDelta strategies, and scatter-gather cluster coordination for Querious.
+  Heartbeat, Warning, Complete), stream leg multiplexing, UI ViewDelta strategies, and scatter-gather cluster coordination for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -18,9 +18,9 @@ dependencies:
   arrow-ipc:
     github: arrow-cr/arrow-ipc
     version: ~> 1.0.0
-  querious-cluster:
-    github: querious-cr/cluster
+  colonnade-cluster:
+    github: colonnade-cr/cluster
     branch: main
-  querious-substrait:
-    github: querious-cr/substrait
+  colonnade-substrait:
+    github: colonnade-cr/substrait
     branch: main
