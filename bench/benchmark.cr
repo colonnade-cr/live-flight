@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-live-flight"
+require "../src/queryflow-live-flight"
 
 module LiveFlightBench
   struct BenchResult
@@ -113,7 +113,7 @@ module LiveFlightBench
     end
 
     source_frames = batches.map_with_index do |b, idx|
-      Colonnade::LiveFlight::LiveFrame.append(
+      QueryFlow::LiveFlight::LiveFrame.append(
         b,
         table: "spans",
         start_row_id: idx.to_i64 * 10_000,
@@ -132,8 +132,8 @@ module LiveFlightBench
       results << measure("live_frame_bincode_50k", 50_000_i64, "rows/s", warmup: 2, iterations: 10) do
         total_rows = 0_i64
         source_frames.each do |frame|
-          fd = frame.to_flight_data(pool, Colonnade::LiveFlight::WireFormat::Bincode, primary_table: "spans")
-          decoded = Colonnade::LiveFlight::LiveFrame.from_flight_data(fd, pool)
+          fd = frame.to_flight_data(pool, QueryFlow::LiveFlight::WireFormat::Bincode, primary_table: "spans")
+          decoded = QueryFlow::LiveFlight::LiveFrame.from_flight_data(fd, pool)
           begin
             total_rows += decoded.batch.not_nil!.row_count
           ensure
@@ -145,18 +145,18 @@ module LiveFlightBench
 
       # 2. LiveReplayBuffer append + cursor-resume over 10k frames (with ring wrap-around & eviction)
       results << measure("replay_buffer_append_10k", 10_000_i64, "frames/s", warmup: 2, iterations: 10) do
-        replay = Colonnade::LiveFlight::LiveReplayBuffer.new(capacity: 2048)
+        replay = QueryFlow::LiveFlight::LiveReplayBuffer.new(capacity: 2048)
         begin
           replayed_total = 0
           10_000.times do |i|
             frame = if (i & 3) == 0
-                      Colonnade::LiveFlight::LiveFrame.append(
+                      QueryFlow::LiveFlight::LiveFrame.append(
                         small_batch.retain,
                         start_row_id: i.to_i64,
                         watermark_ns: i.to_i64 * 1000_i64,
                       )
                     else
-                      Colonnade::LiveFlight::LiveFrame.heartbeat(watermark_ns: i.to_i64 * 1000_i64)
+                      QueryFlow::LiveFlight::LiveFrame.heartbeat(watermark_ns: i.to_i64 * 1000_i64)
                     end
             seq = replay.append(frame)
             frame.release
@@ -178,7 +178,7 @@ module LiveFlightBench
       source_frames.each(&.release)
     end
 
-    report = BenchReport.new("colonnade-live-flight", results)
+    report = BenchReport.new("queryflow-live-flight", results)
     if json_mode
       puts report.to_json
     else

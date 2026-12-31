@@ -1,4 +1,4 @@
-name: colonnade-live-flight
+name: queryflow-live-flight
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Reactive LiveFrame streaming protocol over Arrow Flight (Schema, Data, Append, Update, Expire, Replace,
-  Heartbeat, Warning, Complete), stream leg multiplexing, UI ViewDelta strategies, and scatter-gather cluster coordination for Colonnade.
+  Heartbeat, Warning, Complete), stream leg multiplexing, UI ViewDelta strategies, and scatter-gather cluster coordination for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -18,9 +18,9 @@ dependencies:
   arrow-ipc:
     github: arrow-cr/arrow-ipc
     version: ~> 1.0.0
-  colonnade-cluster:
-    github: colonnade-cr/cluster
+  queryflow-cluster:
+    github: queryflow-cr/cluster
     branch: main
-  colonnade-substrait:
-    github: colonnade-cr/substrait
+  queryflow-substrait:
+    github: queryflow-cr/substrait
     branch: main

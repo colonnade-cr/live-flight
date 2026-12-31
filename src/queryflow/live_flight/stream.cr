@@ -2,7 +2,7 @@ require "sync"
 require "wait_group"
 require "./frame"
 
-module Colonnade
+module QueryFlow
   module LiveFlight
     # Thread-safe single-slot pending warning shared between `LiveStreamSender`
     # and `LiveStream` so a non-blocking publisher (e.g. `ResumableLiveHub`) can
@@ -43,8 +43,8 @@ module Colonnade
     # channel with automatic backpressure and leak-free early cancellation.
     #
     # ```
-    # sender, stream = Colonnade::LiveFlight::LiveStream.pipe(capacity: 8)
-    # sender.send(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # sender, stream = QueryFlow::LiveFlight::LiveStream.pipe(capacity: 8)
+    # sender.send(QueryFlow::LiveFlight::LiveFrame.heartbeat(1_000_i64))
     # sender.finish
     # stream.each(&.release)
     # ```
@@ -138,9 +138,9 @@ module Colonnade
     # `CancellationToken` and zero-leak cleanup on `#close`.
     #
     # ```
-    # stream = Colonnade::LiveFlight::LiveStream.spawn(capacity: 4) do |sender|
-    #   sender.send(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
-    #   sender.send(Colonnade::LiveFlight::LiveFrame.complete)
+    # stream = QueryFlow::LiveFlight::LiveStream.spawn(capacity: 4) do |sender|
+    #   sender.send(QueryFlow::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    #   sender.send(QueryFlow::LiveFlight::LiveFrame.complete)
     # end
     # stream.each do |frame|
     #   puts frame.kind
@@ -334,8 +334,8 @@ module Colonnade
     # explicitly stopped or the target `LiveStreamSender` is cancelled/closed.
     #
     # ```
-    # sender, stream = Colonnade::LiveFlight::LiveStream.pipe
-    # emitter = Colonnade::LiveFlight::HeartbeatEmitter.new(
+    # sender, stream = QueryFlow::LiveFlight::LiveStream.pipe
+    # emitter = QueryFlow::LiveFlight::HeartbeatEmitter.new(
     #   sender,
     #   interval: 500.milliseconds,
     #   initial_watermark_ns: 1_000_i64,
@@ -431,13 +431,13 @@ module Colonnade
     # terminal `Complete` statistics for bounded queries.
     #
     # ```
-    # leg1 = Colonnade::LiveFlight::LiveStream.from_frames([
-    #   Colonnade::LiveFlight::LiveFrame.complete(Colonnade::LiveFlight::QueryStats.new(rows_returned: 10_i64)),
+    # leg1 = QueryFlow::LiveFlight::LiveStream.from_frames([
+    #   QueryFlow::LiveFlight::LiveFrame.complete(QueryFlow::LiveFlight::QueryStats.new(rows_returned: 10_i64)),
     # ])
-    # leg2 = Colonnade::LiveFlight::LiveStream.from_frames([
-    #   Colonnade::LiveFlight::LiveFrame.complete(Colonnade::LiveFlight::QueryStats.new(rows_returned: 20_i64)),
+    # leg2 = QueryFlow::LiveFlight::LiveStream.from_frames([
+    #   QueryFlow::LiveFlight::LiveFrame.complete(QueryFlow::LiveFlight::QueryStats.new(rows_returned: 20_i64)),
     # ])
-    # merged = Colonnade::LiveFlight::StreamMultiplexer.merge_legs([leg1, leg2], live: false)
+    # merged = QueryFlow::LiveFlight::StreamMultiplexer.merge_legs([leg1, leg2], live: false)
     # merged.each(&.release)
     # ```
     module StreamMultiplexer
@@ -667,8 +667,8 @@ module Colonnade
     # - `#close` / `#clear` deterministically `#release`s every buffered frame.
     #
     # ```
-    # buf = Colonnade::LiveFlight::LiveReplayBuffer.new(capacity: 128)
-    # f = Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64)
+    # buf = QueryFlow::LiveFlight::LiveReplayBuffer.new(capacity: 128)
+    # f = QueryFlow::LiveFlight::LiveFrame.heartbeat(1_000_i64)
     # seq = buf.append(f)
     # f.release
     #
@@ -899,8 +899,8 @@ module Colonnade
     # receive missed frames seamlessly followed by live updates.
     #
     # ```
-    # hub = Colonnade::LiveFlight::ResumableLiveHub.new(replay_capacity: 256)
-    # seq = hub.publish(Colonnade::LiveFlight::LiveFrame.heartbeat(1_000_i64))
+    # hub = QueryFlow::LiveFlight::ResumableLiveHub.new(replay_capacity: 256)
+    # seq = hub.publish(QueryFlow::LiveFlight::LiveFrame.heartbeat(1_000_i64))
     # stream = hub.subscribe(resume_from_seq: seq - 1)
     # if frame = stream.next_frame
     #   frame.release
