@@ -1,15 +1,15 @@
 require "arrow-flight"
 require "arrow-ipc"
-require "colonnade-cluster"
-require "colonnade-substrait"
-require "./colonnade/live_flight/frame"
-require "./colonnade/live_flight/bincode"
-require "./colonnade/live_flight/stream"
-require "./colonnade/live_flight/view"
-require "./colonnade/live_flight/coordinator"
-require "./colonnade/live_flight/incremental_agg"
+require "queryflow-cluster"
+require "queryflow-substrait"
+require "./queryflow/live_flight/frame"
+require "./queryflow/live_flight/bincode"
+require "./queryflow/live_flight/stream"
+require "./queryflow/live_flight/view"
+require "./queryflow/live_flight/coordinator"
+require "./queryflow/live_flight/incremental_agg"
 
-module Colonnade
+module QueryFlow
   # Reactive `LiveFrame` streaming protocol over Apache Arrow Flight (`arrow-flight`)
   # and Arrow IPC (`arrow-ipc`), providing typed live frames, schema-once streaming
   # codecs, bounded backpressured multiplexing, replay-from-sequence reconnects,
@@ -17,7 +17,7 @@ module Colonnade
   # SWIM-backed scatter-gather cluster coordination.
   #
   # ```
-  # require "colonnade-live-flight"
+  # require "queryflow-live-flight"
   #
   # pool = Arrow::MemoryPool.new
   # schema = Arrow::Schema.new([
@@ -29,9 +29,9 @@ module Colonnade
   #   Arrow::Float64Array.from_values([0.42], pool: pool),
   # ] of Arrow::ColumnArray)
   #
-  # stream = Colonnade::LiveFlight::LiveStream.from_frames([
-  #   Colonnade::LiveFlight::LiveFrame.schema(schema, shape: Colonnade::LiveFlight::ResponseShape::TimeSeries),
-  #   Colonnade::LiveFlight::LiveFrame.data(batch),
+  # stream = QueryFlow::LiveFlight::LiveStream.from_frames([
+  #   QueryFlow::LiveFlight::LiveFrame.schema(schema, shape: QueryFlow::LiveFlight::ResponseShape::TimeSeries),
+  #   QueryFlow::LiveFlight::LiveFrame.data(batch),
   # ])
   # while frame = stream.next_frame
   #   puts frame.kind

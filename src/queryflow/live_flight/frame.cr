@@ -2,7 +2,7 @@ require "json"
 require "arrow-flight"
 require "arrow-ipc"
 
-module Colonnade
+module QueryFlow
   module LiveFlight
     # Logical presentation shape for a reactive query response.
     enum ResponseShape
@@ -35,7 +35,7 @@ module Colonnade
     #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
     #   Arrow::Field.new("latency_ms", Arrow::DataType.float64, nullable: false),
     # ])
-    # cols = Colonnade::LiveFlight::ColumnDef.from_schema(schema, role: "field")
+    # cols = QueryFlow::LiveFlight::ColumnDef.from_schema(schema, role: "field")
     # cols.map(&.name) # => ["service", "latency_ms"]
     # ```
     struct ColumnDef
@@ -68,13 +68,13 @@ module Colonnade
     # Execution summary statistics carried in `Complete` frame metadata.
     #
     # ```
-    # stats = Colonnade::LiveFlight::QueryStats.new(
+    # stats = QueryFlow::LiveFlight::QueryStats.new(
     #   rows_returned: 250_i64,
     #   execution_time_us: 12_500_i64,
     #   rows_scanned: 10_000_i64,
     #   bytes_read: 65_536_i64,
     # )
-    # frame = Colonnade::LiveFlight::LiveFrame.complete(stats)
+    # frame = QueryFlow::LiveFlight::LiveFrame.complete(stats)
     # frame.release
     # ```
     struct QueryStats
@@ -105,13 +105,13 @@ module Colonnade
     # JSON-serializable frame envelope stored in `Arrow::Flight::FlightData#app_metadata`.
     #
     # ```
-    # meta = Colonnade::LiveFlight::FrameMetadata.new(
-    #   kind: Colonnade::LiveFlight::FrameKind::Heartbeat,
+    # meta = QueryFlow::LiveFlight::FrameMetadata.new(
+    #   kind: QueryFlow::LiveFlight::FrameKind::Heartbeat,
     #   table: "logs",
     #   watermark_ns: 1_700_000_000_000_000_000_i64,
     # ).with_seq_id(7_u64)
     # bytes = meta.to_json_bytes
-    # roundtripped = Colonnade::LiveFlight::FrameMetadata.from_json_bytes(bytes)
+    # roundtripped = QueryFlow::LiveFlight::FrameMetadata.from_json_bytes(bytes)
     # roundtripped.seq_id # => 7_u64
     # ```
     struct FrameMetadata
@@ -202,9 +202,9 @@ module Colonnade
     # when done consuming a frame; `#release` is thread-safe and idempotent.
     #
     # ```
-    # frame = Colonnade::LiveFlight::LiveFrame.heartbeat(Time.utc.to_unix_ns.to_i64)
+    # frame = QueryFlow::LiveFlight::LiveFrame.heartbeat(Time.utc.to_unix_ns.to_i64)
     # flight_data = frame.to_flight_data
-    # decoded = Colonnade::LiveFlight::LiveFrame.from_flight_data(flight_data)
+    # decoded = QueryFlow::LiveFlight::LiveFrame.from_flight_data(flight_data)
     # decoded.release
     # frame.release
     # ```
@@ -552,14 +552,14 @@ module Colonnade
     # `WireFormat::Bincode`.
     #
     # ```
-    # encoder = Colonnade::LiveFlight::LiveStreamEncoder.new
-    # decoder = Colonnade::LiveFlight::LiveStreamDecoder.new
+    # encoder = QueryFlow::LiveFlight::LiveStreamEncoder.new
+    # decoder = QueryFlow::LiveFlight::LiveStreamDecoder.new
     #
-    # fd1 = encoder.encode(Colonnade::LiveFlight::LiveFrame.schema(schema))
+    # fd1 = encoder.encode(QueryFlow::LiveFlight::LiveFrame.schema(schema))
     # f1 = decoder.decode(fd1)
     # f1.release
     #
-    # fd2 = encoder.encode(Colonnade::LiveFlight::LiveFrame.append(batch))
+    # fd2 = encoder.encode(QueryFlow::LiveFlight::LiveFrame.append(batch))
     # f2 = decoder.decode(fd2)
     # f2.release
     # ```
@@ -631,7 +631,7 @@ module Colonnade
     # (and also accepting self-contained full-stream `FlightData` frames).
     #
     # ```
-    # decoder = Colonnade::LiveFlight::LiveStreamDecoder.new
+    # decoder = QueryFlow::LiveFlight::LiveStreamDecoder.new
     # frame = decoder.decode(flight_data)
     # puts decoder.known_schema(frame.table)
     # frame.release

@@ -1,6 +1,6 @@
 require "./frame"
 
-module Colonnade
+module QueryFlow
   module LiveFlight
     # Wire encoding format for `Arrow::Flight::FlightData#app_metadata` and framing rules.
     enum WireFormat
@@ -19,13 +19,13 @@ module Colonnade
     # - `Vec<T>` encoded as `u64` LE element count followed by elements
     #
     # ```
-    # meta = Colonnade::LiveFlight::FrameMetadata.new(
-    #   kind: Colonnade::LiveFlight::FrameKind::Heartbeat,
+    # meta = QueryFlow::LiveFlight::FrameMetadata.new(
+    #   kind: QueryFlow::LiveFlight::FrameKind::Heartbeat,
     #   watermark_ns: 1_000_000_i64,
     #   seq_id: 42_u64,
     # )
-    # bytes = Colonnade::LiveFlight::BincodeCodec.encode(meta)
-    # decoded = Colonnade::LiveFlight::BincodeCodec.decode(bytes)
+    # bytes = QueryFlow::LiveFlight::BincodeCodec.encode(meta)
+    # decoded = QueryFlow::LiveFlight::BincodeCodec.decode(bytes)
     # decoded.watermark_ns # => 1_000_000_i64
     # decoded.seq_id       # => 42_u64
     # ```
@@ -110,7 +110,7 @@ module Colonnade
       MAX_TYPE_DEPTH = 64
 
       # Optional v2 trailing extension magic (`"QLV2"`) appended AFTER a valid
-      # Rust bincode v1 `SeqlMetadata` payload when `seq_id` or rich Colonnade
+      # Rust bincode v1 `SeqlMetadata` payload when `seq_id` or rich QueryFlow
       # column types (`Int8`/`Int16`/`Int32`, `UInt8`/`UInt16`/`UInt32`, `Float32`,
       # `Date32`, `Timestamp`/`Duration` unit and timezone) need lossless
       # preservation without breaking v1 decoders.
@@ -439,7 +439,7 @@ module Colonnade
         end
       end
 
-      # Maps a Colonnade `DataType` string to its top-level Rust `SeqlDataType` discriminant.
+      # Maps a QueryFlow `DataType` string to its top-level Rust `SeqlDataType` discriminant.
       def data_type_tag(type_str : String) : UInt32
         s = type_str.strip
         lower = s.downcase
@@ -486,7 +486,7 @@ module Colonnade
         Arrow::Schema.new(fields)
       end
 
-      # Converts a Colonnade or SeQL type string into a `Arrow::DataType`.
+      # Converts a QueryFlow or SeQL type string into a `Arrow::DataType`.
       def columnar_data_type(type_str : String, depth : Int32 = 0) : Arrow::DataType
         raise Error.new("DataType nesting depth exceeded") if depth > MAX_TYPE_DEPTH
         s = type_str.strip

@@ -1,6 +1,6 @@
-# colonnade-live-flight
+# queryflow-live-flight
 
-Reactive `LiveFrame` streaming protocol over Apache Arrow Flight for Colonnade—combining [`arrow-cr/arrow-flight`](https://github.com/arrow-cr/arrow-flight), [`arrow-cr/arrow-ipc`](https://github.com/arrow-cr/arrow-ipc), SWIM cluster membership ([`colonnade-cr/cluster`](https://github.com/colonnade-cr/cluster)), and Substrait plans ([`colonnade-cr/substrait`](https://github.com/colonnade-cr/substrait)) to deliver live incremental table, time-series, and heatmap updates, stream multiplexing, and scatter-gather cluster queries.
+Reactive `LiveFrame` streaming protocol over Apache Arrow Flight for QueryFlow—combining [`arrow-cr/arrow-flight`](https://github.com/arrow-cr/arrow-flight), [`arrow-cr/arrow-ipc`](https://github.com/arrow-cr/arrow-ipc), SWIM cluster membership ([`queryflow-cr/cluster`](https://github.com/queryflow-cr/cluster)), and Substrait plans ([`queryflow-cr/substrait`](https://github.com/queryflow-cr/substrait)) to deliver live incremental table, time-series, and heatmap updates, stream multiplexing, and scatter-gather cluster queries.
 
 ## Features
 
@@ -15,17 +15,17 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  colonnade-live-flight:
-    github: colonnade-cr/live-flight
+  queryflow-live-flight:
+    github: queryflow-cr/live-flight
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `arrow-flight`, `arrow-ipc`, and `colonnade-cluster`).
+**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `arrow-flight`, `arrow-ipc`, and `queryflow-cluster`).
 
 ## Quick Example
 
 ```crystal
-require "colonnade-live-flight"
+require "queryflow-live-flight"
 
 pool = Arrow::MemoryPool.new
 schema = Arrow::Schema.new([
@@ -37,9 +37,9 @@ batch = Arrow::RecordBatch.new(schema, [
   Arrow::Float64Array.from_values([0.42], pool: pool),
 ] of Arrow::ColumnArray)
 
-stream = Colonnade::LiveFlight::LiveStream.from_frames([
-  Colonnade::LiveFlight::LiveFrame.schema(schema, shape: Colonnade::LiveFlight::ResponseShape::TimeSeries),
-  Colonnade::LiveFlight::LiveFrame.data(batch),
+stream = QueryFlow::LiveFlight::LiveStream.from_frames([
+  QueryFlow::LiveFlight::LiveFrame.schema(schema, shape: QueryFlow::LiveFlight::ResponseShape::TimeSeries),
+  QueryFlow::LiveFlight::LiveFrame.data(batch),
 ])
 while frame = stream.next_frame
   puts "Frame kind: #{frame.metadata.kind}"

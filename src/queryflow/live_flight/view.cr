@@ -1,6 +1,6 @@
 require "./stream"
 
-module Colonnade
+module QueryFlow
   module LiveFlight
     # Reactive UI delta event kinds for desktop and cross-platform clients.
     enum ViewDeltaKind
@@ -20,8 +20,8 @@ module Colonnade
     # UI consumer is finished applying the delta; `#release` is idempotent.
     #
     # ```
-    # delta = Colonnade::LiveFlight::ViewDelta.new(
-    #   kind: Colonnade::LiveFlight::ViewDeltaKind::Heartbeat,
+    # delta = QueryFlow::LiveFlight::ViewDelta.new(
+    #   kind: QueryFlow::LiveFlight::ViewDeltaKind::Heartbeat,
     #   watermark_ns: 1_000_000_i64,
     # )
     # delta.release
@@ -94,9 +94,9 @@ module Colonnade
     # reactive `Channel(ViewDelta | Nil)` tailored to a UI presentation model.
     #
     # ```
-    # class CustomStrategy < Colonnade::LiveFlight::ViewStrategy
-    #   def transform(stream : Colonnade::LiveFlight::LiveStream, capacity : Int32 = 16) : Channel(Colonnade::LiveFlight::ViewDelta | Nil)
-    #     Colonnade::LiveFlight::TableViewStrategy.new.transform(stream, capacity)
+    # class CustomStrategy < QueryFlow::LiveFlight::ViewStrategy
+    #   def transform(stream : QueryFlow::LiveFlight::LiveStream, capacity : Int32 = 16) : Channel(QueryFlow::LiveFlight::ViewDelta | Nil)
+    #     QueryFlow::LiveFlight::TableViewStrategy.new.transform(stream, capacity)
     #   end
     # end
     # ```
@@ -117,7 +117,7 @@ module Colonnade
     # - `Complete`         -> absorbed (channel closes cleanly)
     #
     # ```
-    # strategy = Colonnade::LiveFlight::TableViewStrategy.new
+    # strategy = QueryFlow::LiveFlight::TableViewStrategy.new
     # deltas = strategy.transform(live_stream)
     # while delta = deltas.receive?
     #   puts delta.kind
