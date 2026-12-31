@@ -249,6 +249,21 @@ module QueryFlow
         frame
       end
 
+      # Iterates lazily over every `LiveFrame` in this stream, automatically releasing
+      # each frame after the block finishes its iteration and closing the stream on exit
+      # (normal, `break`, or exception).
+      def each_frame(& : LiveFrame ->) : Nil
+        while frame = next_frame
+          begin
+            yield frame
+          ensure
+            frame.release
+          end
+        end
+      ensure
+        close
+      end
+
       # Pulls the next `LiveFrame`, waiting at most `timeout_span`.
       # Returns `:timeout` if the deadline elapses before a frame arrives.
       def next_frame_with_timeout(timeout_span : Time::Span) : LiveFrame | Symbol | Nil
