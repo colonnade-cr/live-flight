@@ -330,13 +330,8 @@ module QueryFlow
 
         @cancellation.cancel
         @channel.close
-        loop do
-          begin
-            queued = @channel.receive
-            queued.try(&.release)
-          rescue Channel::ClosedError
-            break
-          end
+        while queued = @channel.receive?
+          queued.try(&.release)
         end
 
         @on_close.try(&.call)
